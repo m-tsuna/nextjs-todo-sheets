@@ -91,7 +91,7 @@ export function normalizeInput(raw: unknown, opts: { max: number; required: bool
     throw new TodoStoreError('unknown', `入力が長すぎます（${opts.max}文字まで）`);
   }
   if (opts.required && s.length === 0) {
-    throw new TodoStoreError('unknown', '必須の入力が空です');
+    throw new TodoStoreError('unknown', 'タイトルを入れてください');
   }
   return s;
 }
@@ -150,7 +150,7 @@ async function ensureSheet(sheets: ReturnType<typeof getSheets>, sheetId: string
   await sheets.spreadsheets.values.update({
     spreadsheetId: sheetId,
     range: `${SHEET_NAME}!A1`,
-    valueInputOption: 'USER_ENTERED',
+    valueInputOption: 'RAW',
     requestBody: { values: [HEADER_ROW] },
   });
 }
@@ -188,7 +188,7 @@ async function findRow(sheets: ReturnType<typeof getSheets>, sheetId: string, id
   const rows = res.data.values ?? [];
   const idx = rows.findIndex((r) => r[0] === id);
   if (idx === -1) {
-    throw new TodoStoreError('unknown', 'データが見つかりません（すでに削除されているかもしれません）');
+    throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
   }
   return idx + 2; // 2 行目が配列の 0 番目なので、行番号に直すと +2
 }
@@ -240,7 +240,8 @@ export async function addTodo(input: {
     await sheets.spreadsheets.values.append({
       spreadsheetId: sheetId,
       range: `${SHEET_NAME}!A1`,
-      valueInputOption: 'USER_ENTERED',
+      // RAW：入れた文字をそのまま保存する（「=」で始まるタイトルが計算式にならないように）
+      valueInputOption: 'RAW',
       requestBody: { values: [[todo.id, todo.title, todo.content, todo.dueDate, todo.done ? DONE_MARK : '', todo.createdAt, todo.updatedAt]] },
     });
   } catch (e) {
@@ -292,7 +293,8 @@ export async function updateTodo(
     await sheets.spreadsheets.values.update({
       spreadsheetId: sheetId,
       range: `${SHEET_NAME}!A${row}`,
-      valueInputOption: 'USER_ENTERED',
+      // RAW：入れた文字をそのまま保存する（「=」で始まるタイトルが計算式にならないように）
+      valueInputOption: 'RAW',
       requestBody: { values: [[next.id, next.title, next.content, next.dueDate, next.done ? DONE_MARK : '', next.createdAt, next.updatedAt]] },
     });
     return next;

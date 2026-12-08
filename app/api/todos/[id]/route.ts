@@ -41,10 +41,10 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
 
     const id = String(params.id ?? '');
     if (id.length !== ID_LENGTH) {
-      return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+      return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
     }
     const todo = await updateTodo(id, patch);
-    if (!todo) return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+    if (!todo) return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
     return NextResponse.json(todo, { status: 200 });
   } catch (e) {
     return errorResponse(e);
@@ -56,10 +56,10 @@ export async function DELETE(_req: Request, { params }: { params: { id: string }
   try {
     const id = String(params.id ?? '');
     if (id.length !== ID_LENGTH) {
-      return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+      return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
     }
     const ok = await deleteTodo(id);
-    if (!ok) return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+    if (!ok) return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
     return NextResponse.json({ ok: true }, { status: 200 });
   } catch (e) {
     return errorResponse(e);
