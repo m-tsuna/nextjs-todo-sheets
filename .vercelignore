@@ -1,0 +1,5 @@
+# Vercel に送らないもの（鍵・手元だけのもの）
+.env*
+node_modules
+.next
+.bolt
