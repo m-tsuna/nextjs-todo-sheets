@@ -2,7 +2,7 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Check, Plus, Square, Undo2 } from 'lucide-react';
+import { Check, ChevronDown, Plus, Square, Undo2 } from 'lucide-react';
 import { CONTENT_MAX, TITLE_MAX } from '@/lib/config';
 import {
   Sheet,
@@ -41,6 +41,9 @@ export default function TodoPage() {
   const [confirmDelete, setConfirmDelete] = useState<FormState | null>(null); // 削除チェック用
   const [undo, setUndo] = useState<UndoState | null>(null); // 「元に戻す」バーの中身
   const [loading, setLoading] = useState(true);
+  // 完了にした直後の行（☑ を少し見せてから「完了したもの」にしまうため）
+  const [justDone, setJustDone] = useState<Set<string>>(new Set());
+  const [showDone, setShowDone] = useState(false); // 「完了したもの」を開いているか
   const sendingRef = useRef(false); // いま送信中かどうか（読み直しを止めるのに使う）
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -108,7 +111,7 @@ export default function TodoPage() {
   const today = useToday();
   const sorted = useMemo(() => {
     const rank = (t: Todo) => {
-      if (t.done) return 3;
+      if (t.done && !justDone.has(t.id)) return 3;
       if (!t.dueDate) return 2;
       return 1;
     };
@@ -117,7 +120,10 @@ export default function TodoPage() {
       if (rank(a) === 1) return a.dueDate.localeCompare(b.dueDate);
       return a.createdAt.localeCompare(b.createdAt);
     });
-  }, [todos]);
+  }, [todos, justDone]);
+  // まだやること（完了した直後の行も 0.6 秒だけここに残す）と、完了したもの
+  const active = sorted.filter((t) => !t.done || justDone.has(t.id));
+  const doneList = sorted.filter((t) => t.done && !justDone.has(t.id));
 
   // ------------------------------------------------------------
   // 完了・未完了の切り替え。先に画面を変え、失敗したら元に戻します。
@@ -125,6 +131,17 @@ export default function TodoPage() {
   const toggleDone = async (todo: Todo) => {
     const prev = todos;
     setTodos((ts) => ts.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)));
+    if (!todo.done) {
+      // ☑ と取り消し線を 0.6 秒見せてから、「完了したもの」にしまいます（押せたことが分かるように）
+      setJustDone((s) => new Set(s).add(todo.id));
+      setTimeout(() => {
+        setJustDone((s) => {
+          const n = new Set(s);
+          n.delete(todo.id);
+          return n;
+        });
+      }, 600);
+    }
     sendingRef.current = true;
     try {
       const res = await fetch(`/api/todos/${todo.id}`, {
@@ -297,30 +314,9 @@ export default function TodoPage() {
   // ------------------------------------------------------------
   // 画面
   // ------------------------------------------------------------
-  return (
-    <main className="mx-auto min-h-dvh max-w-md bg-slate-50 px-4 pb-28 pt-6">
-      <h1 className="mb-4 text-xl font-bold text-slate-900">ToDo リスト</h1>
-
-      {banner && (
-        <div
-          role="alert"
-          className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800"
-        >
-          {banner}
-        </div>
-      )}
-
-      {loading ? (
-        <p className="text-sm text-slate-500">読み込み中…</p>
-      ) : sorted.length === 0 ? (
-        <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-600">
-          やることはまだありません。下の「＋ 追加」から登録してください
-        </div>
-      ) : (
-        <ul className="space-y-2">
-          <AnimatePresence initial={false}>
-            {sorted.map((t) => (
-              <motion.li
+  // 一覧の1行（まだやること・完了したものの両方で使う）
+  const renderRow = (t: Todo) => (
+    <motion.li
                 key={t.id}
                 layout
                 initial={{ opacity: 0, y: -8 }}
@@ -377,9 +373,58 @@ export default function TodoPage() {
                 </div>
               </button>
               </motion.li>
-            ))}
-          </AnimatePresence>
-        </ul>
+  );
+
+  return (
+    <main className="mx-auto min-h-dvh max-w-md bg-slate-50 px-4 pb-28 pt-6">
+      <h1 className="mb-4 text-xl font-bold text-slate-900">ToDo リスト</h1>
+
+      {banner && (
+        <div
+          role="alert"
+          className="mb-4 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-800"
+        >
+          {banner}
+        </div>
+      )}
+
+      {loading ? (
+        <p className="text-sm text-slate-500">読み込み中…</p>
+      ) : sorted.length === 0 ? (
+        <div className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-600">
+          やることはまだありません。下の「＋ 追加」から登録してください
+        </div>
+      ) : (
+        <>
+          {active.length === 0 && (
+            <p className="rounded-xl border border-slate-200 bg-white p-6 text-center text-sm text-slate-600">
+              いまやることはありません
+            </p>
+          )}
+          <ul className="space-y-2">
+            <AnimatePresence initial={false}>{active.map(renderRow)}</AnimatePresence>
+          </ul>
+
+          {/* 完了したもの。ふだんは閉じておき、押すと開く */}
+          {doneList.length > 0 && (
+            <div className="mt-6">
+              <button
+                type="button"
+                onClick={() => setShowDone((v) => !v)}
+                className="flex h-11 w-full items-center gap-1 px-1 text-sm text-slate-500"
+                aria-expanded={showDone}
+              >
+                <ChevronDown className={`h-4 w-4 transition-transform ${showDone ? '' : '-rotate-90'}`} />
+                完了したもの（{doneList.length}件）
+              </button>
+              {showDone && (
+                <ul className="mt-1 space-y-2">
+                  <AnimatePresence initial={false}>{doneList.map(renderRow)}</AnimatePresence>
+                </ul>
+              )}
+            </div>
+          )}
+        </>
       )}
 
       {/* 画面下部に固定の「＋ 追加」ボタン */}
