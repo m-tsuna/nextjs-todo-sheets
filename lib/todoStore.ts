@@ -208,16 +208,22 @@ export async function listTodos(): Promise<Todo[]> {
   return readAll();
 }
 
-export async function addTodo(input: { title: string; content: string; dueDate: string }): Promise<Todo> {
+export async function addTodo(input: {
+  title: string;
+  content: string;
+  dueDate: string;
+  id?: string; // 「元に戻す」で作り直すときに使う、元と同じ ID
+  createdAt?: string; // 同じく、元と同じ作成日時
+}): Promise<Todo> {
   const mode = getStoreMode();
   const now = nowString();
   const todo: Todo = {
-    id: newId(),
+    id: input.id || newId(),
     title: input.title,
     content: input.content,
     dueDate: input.dueDate,
     done: false,
-    createdAt: now,
+    createdAt: input.createdAt || now,
     updatedAt: now,
   };
   if (mode === 'trial') {

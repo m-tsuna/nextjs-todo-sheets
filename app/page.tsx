@@ -1,7 +1,8 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Check, Plus, Square } from 'lucide-react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { AnimatePresence, motion } from 'framer-motion';
+import { Check, Plus, Square, Undo2 } from 'lucide-react';
 import { CONTENT_MAX, TITLE_MAX } from '@/lib/config';
 import {
   Sheet,
@@ -22,6 +23,11 @@ type FormState = {
   dueDate: string;
 };
 
+// 画面下に出す「元に戻す」バーの中身。
+type UndoState =
+  | { kind: 'done'; todo: Todo } // 完了にした（未完了に戻せる）
+  | { kind: 'delete'; todo: Todo }; // 削除した（同じ内容で作り直せる）
+
 // 空欄の入力フォーム（新規登録のときの初期状態）
 const emptyForm: FormState = { id: null, title: '', content: '', dueDate: '' };
 
@@ -33,7 +39,17 @@ export default function TodoPage() {
   const [form, setForm] = useState<FormState>(emptyForm);
   const [confirmOverdue, setConfirmOverdue] = useState(false); // 過去の期日チェック用
   const [confirmDelete, setConfirmDelete] = useState<FormState | null>(null); // 削除チェック用
+  const [undo, setUndo] = useState<UndoState | null>(null); // 「元に戻す」バーの中身
   const [loading, setLoading] = useState(true);
+  const sendingRef = useRef(false); // いま送信中かどうか（読み直しを止めるのに使う）
+  const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // 「元に戻す」バーを 5 秒間だけ出します。
+  const showUndo = useCallback((state: UndoState) => {
+    setUndo(state);
+    if (undoTimerRef.current) clearTimeout(undoTimerRef.current);
+    undoTimerRef.current = setTimeout(() => setUndo(null), 5000);
+  }, []);
 
   // ------------------------------------------------------------
   // 一覧を読み込む
@@ -72,6 +88,20 @@ export default function TodoPage() {
     void load();
   }, [load]);
 
+  // ----------------------------------------------------------
+  // 画面が見える状態に戻ったら一覧を取り直します。
+  // 送信中（登録・編集・完了・削除の最中）は邪魔をしないように取り直しません。
+  // ----------------------------------------------------------
+  useEffect(() => {
+    const onVisible = () => {
+      if (document.visibilityState === 'visible' && !sendingRef.current) {
+        void load();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisible);
+    return () => document.removeEventListener('visibilitychange', onVisible);
+  }, [load]);
+
   // ------------------------------------------------------------
   // 並び替え: 期日の近い順 → 期日なし → 完了は一番下。表示用にだけ使います。
   // ------------------------------------------------------------
@@ -95,6 +125,7 @@ export default function TodoPage() {
   const toggleDone = async (todo: Todo) => {
     const prev = todos;
     setTodos((ts) => ts.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)));
+    sendingRef.current = true;
     try {
       const res = await fetch(`/api/todos/${todo.id}`, {
         method: 'PATCH',
@@ -108,9 +139,13 @@ export default function TodoPage() {
         return;
       }
       if (!res.ok) throw new Error();
+      // 完了にしたときだけ「元に戻す」を出します（未完了に戻す操作では出しません）。
+      if (!todo.done) showUndo({ kind: 'done', todo });
     } catch {
       setTodos(prev);
       setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
+    } finally {
+      sendingRef.current = false;
     }
   };
 
@@ -143,6 +178,7 @@ export default function TodoPage() {
     }
     setSheetOpen(false);
     setConfirmOverdue(false);
+    sendingRef.current = true;
 
     try {
       const res = form.id === null
@@ -173,6 +209,8 @@ export default function TodoPage() {
           ? `${e.message} → もう一度お試しください。画面は元に戻しました`
           : '保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました'
       );
+    } finally {
+      sendingRef.current = false;
     }
   };
 
@@ -181,9 +219,11 @@ export default function TodoPage() {
   // ------------------------------------------------------------
   const remove = async (id: string) => {
     const prev = todos;
+    const removed = todos.find((t) => t.id === id);
     setTodos((ts) => ts.filter((t) => t.id !== id));
     setConfirmDelete(null);
     setSheetOpen(false); // 削除したら編集シートも閉じます
+    sendingRef.current = true;
     try {
       const res = await fetch(`/api/todos/${id}`, { method: 'DELETE' });
       if (res.status === 401) {
@@ -192,9 +232,65 @@ export default function TodoPage() {
         return;
       }
       if (!res.ok) throw new Error();
+      // 消した 1 件を覚えておけば、「元に戻す」で同じ ID・作成日時で作り直せます。
+      if (removed) showUndo({ kind: 'delete', todo: removed });
     } catch {
       setTodos(prev);
       setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
+    } finally {
+      sendingRef.current = false;
+    }
+  };
+
+  // ------------------------------------------------------------
+  // 「元に戻す」。完了 → 未完了に戻す、削除 → 同じ ID・作成日時で作り直す。
+  // ------------------------------------------------------------
+  const undoAction = async (state: UndoState) => {
+    setUndo(null);
+    if (state.kind === 'done') {
+      const todo = state.todo;
+      const prev = todos;
+      setTodos((ts) => ts.map((t) => (t.id === todo.id ? { ...t, done: false } : t)));
+      sendingRef.current = true;
+      try {
+        const res = await fetch(`/api/todos/${todo.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ done: false }),
+        });
+        if (!res.ok) throw new Error();
+      } catch {
+        setTodos(prev);
+        setBanner('元に戻せませんでした（通信エラー）→ 電波の良い所でもう一度お試しください');
+      } finally {
+        sendingRef.current = false;
+      }
+      return;
+    }
+    // 削除のやり直し。同じ ID と作成日時を渡して作り直します。
+    const todo = state.todo;
+    const prev = todos;
+    setTodos((ts) => [...ts, { ...todo, done: false }]);
+    sendingRef.current = true;
+    try {
+      const res = await fetch('/api/todos', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          id: todo.id,
+          createdAt: todo.createdAt,
+          title: todo.title,
+          content: todo.content,
+          dueDate: todo.dueDate,
+        }),
+      });
+      if (!res.ok) throw new Error();
+      await load();
+    } catch {
+      setTodos(prev);
+      setBanner('元に戻せませんでした（通信エラー）→ 電波の良い所でもう一度お試しください');
+    } finally {
+      sendingRef.current = false;
     }
   };
 
@@ -222,11 +318,17 @@ export default function TodoPage() {
         </div>
       ) : (
         <ul className="space-y-2">
-          {sorted.map((t) => (
-            <li
-              key={t.id}
-              className="flex items-start gap-3 rounded-xl border border-slate-200 bg-white p-3"
-            >
+          <AnimatePresence initial={false}>
+            {sorted.map((t) => (
+              <motion.li
+                key={t.id}
+                layout
+                initial={{ opacity: 0, y: -8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, height: 0, marginTop: 0, marginBottom: 0 }}
+                transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+                className="flex items-start gap-3 overflow-hidden rounded-xl border border-slate-200 bg-white p-3"
+              >
               {/* 完了・未完了のチェック */}
               <button
                 type="button"
@@ -274,14 +376,35 @@ export default function TodoPage() {
                   )}
                 </div>
               </button>
-            </li>
-          ))}
+              </motion.li>
+            ))}
+          </AnimatePresence>
         </ul>
       )}
 
       {/* 画面下部に固定の「＋ 追加」ボタン */}
       <div className="fixed inset-x-0 bottom-0 border-t border-slate-200 bg-white/90 p-4 backdrop-blur">
         <div className="mx-auto max-w-md">
+          {/* 「元に戻す」バー。完了・削除のあと 5 秒間だけ出ます。 */}
+          <AnimatePresence>
+            {undo && (
+              <motion.div
+                initial={{ opacity: 0, y: 8 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: 8 }}
+                className="mb-2 flex items-center justify-between gap-3 rounded-xl bg-slate-800 px-4 py-3 text-sm text-white"
+              >
+                <span>{undo.kind === 'done' ? '完了にしました' : '削除しました'}</span>
+                <button
+                  type="button"
+                  onClick={() => void undoAction(undo)}
+                  className="flex h-11 items-center gap-1 rounded-lg px-3 font-semibold text-blue-300 hover:text-blue-200"
+                >
+                  <Undo2 className="h-4 w-4" /> 元に戻す
+                </button>
+              </motion.div>
+            )}
+          </AnimatePresence>
           <Button
             type="button"
             onClick={() => {

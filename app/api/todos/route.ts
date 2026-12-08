@@ -4,6 +4,7 @@ import {
   CONTENT_MAX,
   ENV_SERVICE_ACCOUNT,
   ENV_SPREADSHEET_ID,
+  ID_LENGTH,
   TITLE_MAX,
 } from '@/lib/config';
 import {
@@ -54,7 +55,23 @@ export async function POST(req: Request) {
     if (!isValidDueDate(dueDateRaw)) {
       return NextResponse.json({ message: '期日の形式が正しくありません' }, { status: 400 });
     }
-    const todo = await addTodo({ title, content, dueDate: dueDateRaw as string });
+    // 「元に戻す」で作り直すときは、元と同じ ID と作成日時を受け取ります。
+    const idRaw = (body as { id?: unknown }).id;
+    const createdAtRaw = (body as { createdAt?: unknown }).createdAt;
+    const idPattern = new RegExp(`^[A-Za-z0-9]{${ID_LENGTH}}$`);
+    const id =
+      typeof idRaw === 'string' && idPattern.test(idRaw) ? idRaw : undefined;
+    const createdAt =
+      typeof createdAtRaw === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(createdAtRaw)
+        ? createdAtRaw
+        : undefined;
+    const todo = await addTodo({
+      title,
+      content,
+      dueDate: dueDateRaw as string,
+      id,
+      createdAt,
+    });
     return NextResponse.json(todo, { status: 201 });
   } catch (e) {
     return errorResponse(e);
