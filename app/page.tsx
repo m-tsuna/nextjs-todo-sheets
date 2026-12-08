@@ -38,21 +38,35 @@ export default function TodoPage() {
   // ------------------------------------------------------------
   // 一覧を読み込む
   // ------------------------------------------------------------
-  const load = useCallback(async () => {
-    try {
-      const res = await fetch('/api/todos', { cache: 'no-store' });
-      const data = (await res.json()) as ListResponse;
-      setTodos(data.todos ?? []);
-      setMode(data.mode);
-      if (data.mode === 'error' && data.message) setBanner(data.message);
-      else if (data.mode === 'trial') setBanner('お試しモード（保存されません）');
-      else setBanner(null);
-    } catch {
-      setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
+  const load = useCallback(
+    async (retried = false) => {
+      try {
+        const res = await fetch('/api/todos', { cache: 'no-store' });
+        if (res.status === 401) {
+          setBanner('ログインが切れました → 合言葉をもう一度入れてください');
+          setLoading(false);
+          return;
+        }
+        const data = (await res.json()) as ListResponse;
+        setTodos(data.todos ?? []);
+        setMode(data.mode);
+        if (data.mode === 'error' && data.message) setBanner(data.message);
+        else if (data.mode === 'trial') setBanner('お試しモード（保存されません）');
+        else setBanner(null);
+      } catch {
+        setBanner('一覧を読み込めませんでした（通信エラー）→ 電波の良い所で画面を開き直してください');
+        // 失敗したら 1 秒後に 1 回だけやり直します。
+        if (!retried) {
+          setTimeout(() => {
+            void load(true);
+          }, 1000);
+        }
+      } finally {
+        setLoading(false);
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     void load();
@@ -87,6 +101,12 @@ export default function TodoPage() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ done: !todo.done }),
       });
+      if (res.status === 401) {
+        setTodos(prev);
+        setBanner('ログインが切れました → 合言葉をもう一度入れてください');
+        window.location.href = '/login';
+        return;
+      }
       if (!res.ok) throw new Error();
     } catch {
       setTodos(prev);
@@ -136,6 +156,11 @@ export default function TodoPage() {
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({ title, content, dueDate }),
           });
+      if (res.status === 401) {
+        setBanner('ログインが切れました → 合言葉をもう一度入れてください');
+        window.location.href = '/login';
+        return;
+      }
       if (!res.ok) {
         const data = await res.json().catch(() => ({}));
         throw new Error(typeof data.message === 'string' ? data.message : '');
@@ -158,8 +183,14 @@ export default function TodoPage() {
     const prev = todos;
     setTodos((ts) => ts.filter((t) => t.id !== id));
     setConfirmDelete(null);
+    setSheetOpen(false); // 削除したら編集シートも閉じます
     try {
       const res = await fetch(`/api/todos/${id}`, { method: 'DELETE' });
+      if (res.status === 401) {
+        setBanner('ログインが切れました → 合言葉をもう一度入れてください');
+        window.location.href = '/login';
+        return;
+      }
       if (!res.ok) throw new Error();
     } catch {
       setTodos(prev);
@@ -318,7 +349,7 @@ export default function TodoPage() {
               }}
               className="h-12 w-full rounded-xl bg-blue-600 text-base font-bold text-white hover:bg-blue-700"
             >
-              登録する
+              {form.id === null ? '登録する' : '保存する'}
             </Button>
 
             {/* 編集のときだけ出る「削除」 */}

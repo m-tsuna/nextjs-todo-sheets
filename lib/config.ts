@@ -23,3 +23,9 @@ export const TIME_ZONE = 'Asia/Tokyo';
 // 環境変数の名前。Cloudflare や Vercel などの設定画面で使う名前です。
 export const ENV_SERVICE_ACCOUNT = 'GOOGLE_SERVICE_ACCOUNT_JSON';
 export const ENV_SPREADSHEET_ID = 'SPREADSHEET_ID';
+export const ENV_PASSWORD = 'APP_PASSWORD'; // ログインの合言葉
+export const ENV_SESSION_SECRET = 'SESSION_SECRET'; // Cookie の署名に使う鍵
+
+// ログインの Cookie。
+export const SESSION_COOKIE = 'todo_session'; // Cookie の名前
+export const SESSION_DAYS = 30; // Cookie の有効期間（日）
