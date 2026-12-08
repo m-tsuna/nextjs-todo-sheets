@@ -1,0 +1,87 @@
+// ToDo の 1 件を更新（PATCH）・削除（DELETE）する API です。
+// URL に含まれる [id] の部分が、ToDo の ID（8文字）になります。
+import { NextResponse } from 'next/server';
+import { CONTENT_MAX, ID_LENGTH, TITLE_MAX } from '@/lib/config';
+import {
+  TodoStoreError,
+  deleteTodo,
+  isValidDueDate,
+  normalizeInput,
+  updateTodo,
+} from '@/lib/todoStore';
+
+export const dynamic = 'force-dynamic';
+
+// PATCH /api/todos/[id] … タイトル・内容・期日・完了のどれかを更新します。
+export async function PATCH(req: Request, { params }: { params: { id: string } }) {
+  try {
+    const body = await req.json().catch(() => ({}));
+    const b = body as {
+      title?: unknown;
+      content?: unknown;
+      dueDate?: unknown;
+      done?: unknown;
+    };
+    const patch: { title?: string; content?: string; dueDate?: string; done?: boolean } = {};
+
+    if (b.title !== undefined) patch.title = normalizeInput(b.title, { max: TITLE_MAX, required: true });
+    if (b.content !== undefined) patch.content = normalizeInput(b.content, { max: CONTENT_MAX, required: false });
+    if (b.dueDate !== undefined) {
+      if (!isValidDueDate(b.dueDate)) {
+        return NextResponse.json({ message: '期日の形式が正しくありません' }, { status: 400 });
+      }
+      patch.dueDate = b.dueDate as string;
+    }
+    if (b.done !== undefined) {
+      if (typeof b.done !== 'boolean') {
+        return NextResponse.json({ message: '完了の指定が正しくありません' }, { status: 400 });
+      }
+      patch.done = b.done;
+    }
+
+    const id = String(params.id ?? '');
+    if (id.length !== ID_LENGTH) {
+      return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+    }
+    const todo = await updateTodo(id, patch);
+    if (!todo) return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+    return NextResponse.json(todo, { status: 200 });
+  } catch (e) {
+    return errorResponse(e);
+  }
+}
+
+// DELETE /api/todos/[id] … ToDo を 1 件削除します。
+export async function DELETE(_req: Request, { params }: { params: { id: string } }) {
+  try {
+    const id = String(params.id ?? '');
+    if (id.length !== ID_LENGTH) {
+      return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+    }
+    const ok = await deleteTodo(id);
+    if (!ok) return NextResponse.json({ message: 'データが見つかりません' }, { status: 404 });
+    return NextResponse.json({ ok: true }, { status: 200 });
+  } catch (e) {
+    return errorResponse(e);
+  }
+}
+
+// エラーを「利用者向けのメッセージ」に訳して返します。
+function errorResponse(e: unknown) {
+  if (e instanceof TodoStoreError) {
+    if (e.kind === 'missing-env') {
+      return NextResponse.json(
+        { message: '設定が足りません（環境変数）→ Vercel の環境変数に入れてください' },
+        { status: 500 }
+      );
+    }
+    if (e.kind === 'sheet-unavailable') {
+      return NextResponse.json(
+        { message: 'スプレッドシートを開けません → サービスアカウントのメールを「編集者」で共有しているか確かめてください' },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({ message: e.message }, { status: 400 });
+  }
+  return NextResponse.json({ message: '保存できませんでした（通信エラー）' }, { status: 500 });
+}

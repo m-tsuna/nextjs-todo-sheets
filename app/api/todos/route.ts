@@ -1,0 +1,82 @@
+// 一覧の取得（GET）と新規登録（POST）を受け持つ API です。
+import { NextResponse } from 'next/server';
+import {
+  CONTENT_MAX,
+  ENV_SERVICE_ACCOUNT,
+  ENV_SPREADSHEET_ID,
+  TITLE_MAX,
+} from '@/lib/config';
+import {
+  TodoStoreError,
+  addTodo,
+  getStoreMode,
+  isValidDueDate,
+  listTodos,
+  normalizeInput,
+} from '@/lib/todoStore';
+
+export const dynamic = 'force-dynamic';
+
+// GET /api/todos … ToDo の一覧を返します。
+export async function GET() {
+  const mode = getStoreMode();
+  try {
+    if (mode === 'error') {
+      // 本番ビルドなのに設定が足りないとき。
+      const missing = !process.env[ENV_SERVICE_ACCOUNT] ? ENV_SERVICE_ACCOUNT : ENV_SPREADSHEET_ID;
+      return NextResponse.json(
+        { mode: 'error', todos: [], message: `設定が足りません（${missing}）→ Vercel の環境変数に入れてください` },
+        { status: 200 }
+      );
+    }
+    const todos = await listTodos();
+    return NextResponse.json({ mode, todos }, { status: 200 });
+  } catch (e) {
+    return errorResponse(e);
+  }
+}
+
+// POST /api/todos … 新しい ToDo を 1 件追加します。
+export async function POST(req: Request) {
+  const mode = getStoreMode();
+  try {
+    if (mode === 'error') {
+      const missing = !process.env[ENV_SERVICE_ACCOUNT] ? ENV_SERVICE_ACCOUNT : ENV_SPREADSHEET_ID;
+      return NextResponse.json(
+        { message: `設定が足りません（${missing}）→ Vercel の環境変数に入れてください` },
+        { status: 500 }
+      );
+    }
+    const body = await req.json().catch(() => ({}));
+    const title = normalizeInput((body as { title?: unknown }).title, { max: TITLE_MAX, required: true });
+    const content = normalizeInput((body as { content?: unknown }).content, { max: CONTENT_MAX, required: false });
+    const dueDateRaw = (body as { dueDate?: unknown }).dueDate;
+    if (!isValidDueDate(dueDateRaw)) {
+      return NextResponse.json({ message: '期日の形式が正しくありません' }, { status: 400 });
+    }
+    const todo = await addTodo({ title, content, dueDate: dueDateRaw as string });
+    return NextResponse.json(todo, { status: 201 });
+  } catch (e) {
+    return errorResponse(e);
+  }
+}
+
+// エラーを「利用者向けのメッセージ」に訳して返します。
+function errorResponse(e: unknown) {
+  if (e instanceof TodoStoreError) {
+    if (e.kind === 'missing-env') {
+      return NextResponse.json(
+        { message: '設定が足りません（環境変数）→ Vercel の環境変数に入れてください' },
+        { status: 500 }
+      );
+    }
+    if (e.kind === 'sheet-unavailable') {
+      return NextResponse.json(
+        { message: 'スプレッドシートを開けません → サービスアカウントのメールを「編集者」で共有しているか確かめてください' },
+        { status: 500 }
+      );
+    }
+    return NextResponse.json({ message: e.message }, { status: 400 });
+  }
+  return NextResponse.json({ message: '保存できませんでした（通信エラー）' }, { status: 500 });
+}

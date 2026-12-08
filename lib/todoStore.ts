@@ -1,0 +1,331 @@
+// Google スプレッドシートへの読み書きを、このファイル 1 つにまとめています。
+// 画面側（ページ）や API は、このファイルの関数を呼び出すだけで動きます。
+//
+// 仕組み:
+// - スプレッドシートは「表計算の 1 つのファイル」で、その中のタブが "todos_js"。
+// - 1 行 = ToDo 1 件。1 行目は見出し、2 行目以降にデータを書きます。
+// - 行を探すときは、行番号ではなく「ID（8文字）」を目印にします。
+// - 環境変数が足りない場合は、サーバーのメモリ（一時的な保存場所）に保存する
+//   「お試しモード」で動かします。※本番ビルドでは使えません。
+
+import { google } from 'googleapis';
+import { randomUUID } from 'crypto';
+import {
+  DONE_MARK,
+  ENV_SERVICE_ACCOUNT,
+  ENV_SPREADSHEET_ID,
+  HEADER_ROW,
+  ID_LENGTH,
+  SHEET_NAME,
+  TIME_ZONE,
+} from './config';
+import type { Todo } from './types';
+
+// ---------------------------------------------------------------
+// エラーの種類。API 側で「利用者へのメッセージ」に訳すために使います。
+// ---------------------------------------------------------------
+export class TodoStoreError extends Error {
+  constructor(
+    public kind: 'missing-env' | 'sheet-unavailable' | 'unknown',
+    message: string
+  ) {
+    super(message);
+  }
+}
+
+// ---------------------------------------------------------------
+// お試しモード（メモリ保存）の実体。
+// サーバーを再起動すると消えるので「お試し」です。
+// ---------------------------------------------------------------
+const memoryTodos: Todo[] = [];
+
+export type StoreMode = 'sheets' | 'trial' | 'error';
+
+// 今どのモードで動くかを調べます。
+function hasEnv(): boolean {
+  return Boolean(process.env[ENV_SERVICE_ACCOUNT] && process.env[ENV_SPREADSHEET_ID]);
+}
+
+export function getStoreMode(): StoreMode {
+  if (hasEnv()) return 'sheets';
+  // 本番ビルド（NODE_ENV=production）ではお試しモードは禁止です。
+  if (process.env.NODE_ENV === 'production') return 'error';
+  return 'trial';
+}
+
+// ---------------------------------------------------------------
+// 「今の日時」や「今日」を、文字列で作るための関数。
+// ※JavaScript の Date は世界標準時で動くので、日本時間に直して使います。
+// ---------------------------------------------------------------
+function formatParts(d: Date, withTime: boolean): string {
+  const p = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: TIME_ZONE,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    ...(withTime ? { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false } : {}),
+  }).formatToParts(d);
+  const get = (t: string) => p.find((x) => x.type === t)?.value ?? '';
+  const day = `${get('year')}-${get('month')}-${get('day')}`;
+  if (!withTime) return day;
+  return `${day} ${get('hour')}:${get('minute')}:${get('second')}`;
+}
+
+// 「YYYY-MM-DD HH:MM:SS」（日本時間）
+function nowString(): string {
+  return formatParts(new Date(), true);
+}
+
+// 「YYYY-MM-DD」（日本時間の今日）
+export function todayString(): string {
+  return formatParts(new Date(), false);
+}
+
+// ---------------------------------------------------------------
+// ToDo の入力値をきれいにします（前後の空白を取る・文字数の上限を守る）。
+// API でもこの関数を使って確かめるので、ここに置いています。
+// ---------------------------------------------------------------
+export function normalizeInput(raw: unknown, opts: { max: number; required: boolean }): string {
+  const s = typeof raw === 'string' ? raw.trim() : '';
+  if (s.length > opts.max) {
+    throw new TodoStoreError('unknown', `入力が長すぎます（${opts.max}文字まで）`);
+  }
+  if (opts.required && s.length === 0) {
+    throw new TodoStoreError('unknown', '必須の入力が空です');
+  }
+  return s;
+}
+
+// 期日が「YYYY-MM-DD」の形か確かめます（例: 2024-06-30）。
+export function isValidDueDate(v: unknown): boolean {
+  if (typeof v !== 'string' || v === '') return true; // 空なら「期日なし」でOK
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(v)) return false;
+  const d = new Date(`${v}T00:00:00Z`);
+  return !Number.isNaN(d.getTime());
+}
+
+// ---------------------------------------------------------------
+// スプレッドシートに接続する部分。
+// 「サービスアカウント」という専用アカウントの鍵（JSON）を使って認証します。
+// ---------------------------------------------------------------
+let cached: { sheetId: string; sheets: ReturnType<typeof getSheets> } | null = null;
+
+function getSheets() {
+  const raw = process.env[ENV_SERVICE_ACCOUNT]!;
+  const creds = JSON.parse(raw);
+  const auth = new google.auth.GoogleAuth({
+    credentials: {
+      client_email: creds.client_email,
+      private_key: creds.private_key,
+    },
+    scopes: ['https://www.googleapis.com/auth/spreadsheets'],
+  });
+  return google.sheets({ version: 'v4', auth });
+}
+
+async function connect() {
+  if (cached) return cached;
+  try {
+    const sheetId = process.env[ENV_SPREADSHEET_ID]!;
+    const sheets = getSheets();
+    cached = { sheetId, sheets };
+  } catch (e) {
+    // 鍵の JSON が読めない場合など。
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+  return cached;
+}
+
+// タブ（"todos_js"）が無ければ、見出し付きで作ります。
+async function ensureSheet(sheets: ReturnType<typeof getSheets>, sheetId: string) {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: sheetId });
+  const found = meta.data.sheets?.some((s) => s.properties?.title === SHEET_NAME);
+  if (found) return;
+  await sheets.spreadsheets.batchUpdate({
+    spreadsheetId: sheetId,
+    requestBody: {
+      requests: [{ addSheet: { properties: { title: SHEET_NAME } } }],
+    },
+  });
+  await sheets.spreadsheets.values.update({
+    spreadsheetId: sheetId,
+    range: `${SHEET_NAME}!A1`,
+    valueInputOption: 'USER_ENTERED',
+    requestBody: { values: [HEADER_ROW] },
+  });
+}
+
+// シートの全行を読み、ToDo の配列にします。
+async function readAll(): Promise<Todo[]> {
+  const { sheetId, sheets } = await connect();
+  try {
+    await ensureSheet(sheets, sheetId);
+  } catch (e) {
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId: sheetId,
+    range: `${SHEET_NAME}!A2:G`,
+  });
+  const rows = res.data.values ?? [];
+  return rows.map((r) => ({
+    id: r[0] ?? '',
+    title: r[1] ?? '',
+    content: r[2] ?? '',
+    dueDate: r[3] ?? '',
+    done: r[4] === DONE_MARK,
+    createdAt: r[5] ?? '',
+    updatedAt: r[6] ?? '',
+  }));
+}
+
+// ID で行を探し、その行番号（1 行目の見出しを 1 と数える）を返します。
+async function findRow(sheets: ReturnType<typeof getSheets>, sheetId: string, id: string): Promise<number> {
+  const res = await sheets.spreadsheets.values.get({
+    spreadsheetId: sheetId,
+    range: `${SHEET_NAME}!A2:A`,
+  });
+  const rows = res.data.values ?? [];
+  const idx = rows.findIndex((r) => r[0] === id);
+  if (idx === -1) {
+    throw new TodoStoreError('unknown', 'データが見つかりません（すでに削除されているかもしれません）');
+  }
+  return idx + 2; // 2 行目が配列の 0 番目なので、行番号に直すと +2
+}
+
+// ID が重ならない 8 文字を作ります。
+function newId(): string {
+  return randomUUID().replace(/\D/g, '').slice(0, ID_LENGTH) || Math.random().toFixed(8).replace('.', '');
+}
+
+// ---------------------------------------------------------------
+// 外から使う 4 つの操作（一覧・追加・更新・削除）。
+// ---------------------------------------------------------------
+export async function listTodos(): Promise<Todo[]> {
+  const mode = getStoreMode();
+  if (mode === 'trial') return [...memoryTodos];
+  if (mode === 'error') throw new TodoStoreError('missing-env', '設定が足りません');
+  return readAll();
+}
+
+export async function addTodo(input: { title: string; content: string; dueDate: string }): Promise<Todo> {
+  const mode = getStoreMode();
+  const now = nowString();
+  const todo: Todo = {
+    id: newId(),
+    title: input.title,
+    content: input.content,
+    dueDate: input.dueDate,
+    done: false,
+    createdAt: now,
+    updatedAt: now,
+  };
+  if (mode === 'trial') {
+    memoryTodos.push(todo);
+    return todo;
+  }
+  const { sheetId, sheets } = await connect();
+  try {
+    await ensureSheet(sheets, sheetId);
+  } catch (e) {
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+  try {
+    await sheets.spreadsheets.values.append({
+      spreadsheetId: sheetId,
+      range: `${SHEET_NAME}!A1`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: { values: [[todo.id, todo.title, todo.content, todo.dueDate, todo.done ? DONE_MARK : '', todo.createdAt, todo.updatedAt]] },
+    });
+  } catch (e) {
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+  return todo;
+}
+
+export async function updateTodo(
+  id: string,
+  patch: { title?: string; content?: string; dueDate?: string; done?: boolean }
+): Promise<Todo | null> {
+  const mode = getStoreMode();
+  if (mode === 'trial') {
+    const t = memoryTodos.find((x) => x.id === id);
+    if (!t) return null;
+    if (patch.title !== undefined) t.title = patch.title;
+    if (patch.content !== undefined) t.content = patch.content;
+    if (patch.dueDate !== undefined) t.dueDate = patch.dueDate;
+    if (patch.done !== undefined) t.done = patch.done;
+    t.updatedAt = nowString();
+    return t;
+  }
+  const { sheetId, sheets } = await connect();
+  try {
+    const row = await findRow(sheets, sheetId, id);
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: sheetId,
+      range: `${SHEET_NAME}!A${row}:G${row}`,
+    });
+    const r = res.data.values?.[0] ?? [];
+    const current: Todo = {
+      id: r[0] ?? '',
+      title: r[1] ?? '',
+      content: r[2] ?? '',
+      dueDate: r[3] ?? '',
+      done: r[4] === DONE_MARK,
+      createdAt: r[5] ?? '',
+      updatedAt: r[6] ?? '',
+    };
+    const next: Todo = {
+      ...current,
+      title: patch.title !== undefined ? patch.title : current.title,
+      content: patch.content !== undefined ? patch.content : current.content,
+      dueDate: patch.dueDate !== undefined ? patch.dueDate : current.dueDate,
+      done: patch.done !== undefined ? patch.done : current.done,
+      updatedAt: nowString(),
+    };
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: sheetId,
+      range: `${SHEET_NAME}!A${row}`,
+      valueInputOption: 'USER_ENTERED',
+      requestBody: { values: [[next.id, next.title, next.content, next.dueDate, next.done ? DONE_MARK : '', next.createdAt, next.updatedAt]] },
+    });
+    return next;
+  } catch (e) {
+    if (e instanceof TodoStoreError) throw e;
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+}
+
+export async function deleteTodo(id: string): Promise<boolean> {
+  const mode = getStoreMode();
+  if (mode === 'trial') {
+    const idx = memoryTodos.findIndex((x) => x.id === id);
+    if (idx === -1) return false;
+    memoryTodos.splice(idx, 1);
+    return true;
+  }
+  const { sheetId, sheets } = await connect();
+  try {
+    const row = await findRow(sheets, sheetId, id);
+    await sheets.spreadsheets.batchUpdate({
+      spreadsheetId: sheetId,
+      requestBody: {
+        requests: [{ deleteDimension: { range: { sheetId: await getSheetInternalId(sheets, sheetId), dimension: 'ROWS', startIndex: row - 1, endIndex: row } } }],
+      },
+    });
+    return true;
+  } catch (e) {
+    if (e instanceof TodoStoreError) throw e;
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+}
+
+// 削除に必要な「シート内部の番号」を調べます。
+async function getSheetInternalId(sheets: ReturnType<typeof getSheets>, sheetId: string): Promise<number> {
+  const meta = await sheets.spreadsheets.get({ spreadsheetId: sheetId });
+  const target = meta.data.sheets?.find((s) => s.properties?.title === SHEET_NAME);
+  if (!target?.properties?.sheetId) {
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+  return target.properties.sheetId;
+}
