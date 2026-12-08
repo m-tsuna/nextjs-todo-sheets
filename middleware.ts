@@ -8,7 +8,8 @@
 // そこで署名の確かめには Web Crypto（crypto.subtle）を使っています。
 
 import { NextResponse, type NextRequest } from 'next/server';
-import { ENV_SESSION_SECRET, SESSION_COOKIE } from '@/lib/config';
+import { SESSION_COOKIE } from '@/lib/config';
+import { getAuthConfig, missingMessage } from '@/lib/auth';
 
 // 署名を確かめます（「値.署名」の形を app/api/login と同じやり方で照合します）。
 async function isValidSession(cookieValue: string | undefined, secret: string): Promise<boolean> {
@@ -58,14 +59,22 @@ export async function middleware(req: NextRequest) {
     if (origin) {
       const allowed = `${req.nextUrl.protocol}//${req.nextUrl.host}`;
       if (origin !== allowed) {
-        return NextResponse.json({ message: '保存できませんでした（通信エラー）' }, { status: 403 });
+        return NextResponse.json({ message: '別のサイトからの送信は受け付けません' }, { status: 403 });
       }
     }
   }
 
   // --- ログイン確認 ---
-  const secret = process.env[ENV_SESSION_SECRET] || 'trial-session-secret';
-  const loggedIn = await isValidSession(req.cookies.get(SESSION_COOKIE)?.value, secret);
+  // 鍵はログイン API と同じ関数から受け取ります（食い違わないように）。
+  const auth = getAuthConfig();
+  if (!auth.ok) {
+    // 本番で設定が足りないとき：API は理由を返し、画面はログイン画面で理由を見せます。
+    if (isApi) return NextResponse.json({ message: missingMessage(auth.missing) }, { status: 500 });
+    const url = req.nextUrl.clone();
+    url.pathname = '/login';
+    return NextResponse.redirect(url);
+  }
+  const loggedIn = await isValidSession(req.cookies.get(SESSION_COOKIE)?.value, auth.secret);
 
   if (loggedIn) return NextResponse.next();
 

@@ -29,7 +29,12 @@ export default function LoginPage() {
         return;
       }
       if (!res.ok) {
-        setError('ログインできませんでした（通信エラー）→ 電波の良い所でもう一度お試しください');
+        const data = await res.json().catch(() => ({}));
+        setError(
+          typeof data.message === 'string'
+            ? data.message
+            : 'ログインできませんでした（通信エラー）→ 電波の良い所でもう一度お試しください'
+        );
         return;
       }
       // ログインできたら一覧へ進みます（全量を読み直します）。
