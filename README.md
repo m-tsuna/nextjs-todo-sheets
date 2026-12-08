@@ -8,7 +8,7 @@ Bolt.new（AI が Web アプリを作るサービス）で土台を作り、Clau
 やることは Google スプレッドシートに保存され、Vercel で公開しています。
 同じ要件を Python（Flask）で作った版 [flask-todo-sheets](https://github.com/m-tsuna/flask-todo-sheets) と見比べるために作りました。
 
-<!-- スクショ：docs/screenshot.png -->
+<img src="docs/screenshot.jpg" alt="スマホで開いた一覧の画面" width="300">
 
 ## できること
 
