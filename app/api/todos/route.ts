@@ -65,12 +65,19 @@ export async function POST(req: Request) {
       typeof createdAtRaw === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(createdAtRaw)
         ? createdAtRaw
         : undefined;
+    // 並び順（元に戻すとき）。数字でなければ使わず、新しい順番にします。
+    const orderRaw = (body as { order?: unknown }).order;
+    const order =
+      id && (orderRaw === null || (typeof orderRaw === 'number' && Number.isFinite(orderRaw)))
+        ? (orderRaw as number | null)
+        : undefined;
     const todo = await addTodo({
       title,
       content,
       dueDate: dueDateRaw as string,
       id,
       createdAt,
+      order,
     });
     return NextResponse.json(todo, { status: 201 });
   } catch (e) {

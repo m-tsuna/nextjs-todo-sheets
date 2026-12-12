@@ -10,6 +10,7 @@ export type Todo = {
   done: boolean; // 完了しているか
   createdAt: string; // 作成日時
   updatedAt: string; // 更新日時
+  order: number | null; // 「自分の順」の並び順（小さいほど上。未設定は null）
 };
 
 // GET /api/todos の返事の形。

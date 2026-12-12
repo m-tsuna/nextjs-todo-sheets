@@ -1,9 +1,9 @@
 'use client';
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AnimatePresence, motion } from 'framer-motion';
-import { Check, ChevronDown, Plus, Square, Undo2, WifiOff, X } from 'lucide-react';
-import { CONTENT_MAX, INSTALL_HINT_KEY, LIST_CACHE_KEY, TITLE_MAX } from '@/lib/config';
+import { AnimatePresence, Reorder, motion, useDragControls } from 'framer-motion';
+import { Check, ChevronDown, GripVertical, Plus, Square, Undo2, WifiOff, X } from 'lucide-react';
+import { CONTENT_MAX, INSTALL_HINT_KEY, LIST_CACHE_KEY, SORT_MODE_KEY, TITLE_MAX } from '@/lib/config';
 import {
   Sheet,
   SheetContent,
@@ -94,6 +94,11 @@ export default function TodoPage() {
   const [offlineAlert, setOfflineAlert] = useState(false); // 「圏外のため変更できません」を出しているか
   const offlineAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [showInstallHint, setShowInstallHint] = useState(false); // 「ホーム画面に追加」の案内
+  // 一覧の並び方：'due' 期日順 ／ 'custom' 自分の順（ドラッグで並べ替えられる）
+  const [sortMode, setSortMode] = useState<'due' | 'custom'>('due');
+  // ドラッグ中の並び（指を離すまでは画面の中だけで動かし、離したら保存する）
+  const [dragIds, setDragIds] = useState<string[] | null>(null);
+  const dragIdsRef = useRef<string[] | null>(null);
 
   // 圏外なら「変更できません」を4秒出して true を返します。変更の操作の最初に呼びます。
   const blockIfOffline = useCallback((): boolean => {
@@ -243,6 +248,24 @@ export default function TodoPage() {
     setShowInstallHint(!standalone && touch && !closed);
   }, []);
 
+  // 前に選んだ並び方を読み出します。
+  useEffect(() => {
+    try {
+      if (localStorage.getItem(SORT_MODE_KEY) === 'custom') setSortMode('custom');
+    } catch {
+      // 読めなければ期日順のまま。
+    }
+  }, []);
+
+  const changeSortMode = (m: 'due' | 'custom') => {
+    setSortMode(m);
+    try {
+      localStorage.setItem(SORT_MODE_KEY, m);
+    } catch {
+      // 覚えられなくても、この画面では切り替わります。
+    }
+  };
+
   const closeInstallHint = () => {
     setShowInstallHint(false);
     try {
@@ -253,24 +276,90 @@ export default function TodoPage() {
   };
 
   // ------------------------------------------------------------
-  // 並び替え: 期日の近い順 → 期日なし → 完了は一番下。表示用にだけ使います。
+  // 並べ方（表示用にだけ使います）
+  // - 期日順：期日の近い順 → 期日なし → 完了は一番下
+  // - 自分の順：並び順の小さい順 → 並び順の無い古い行は期日順 → 完了は一番下
   // ------------------------------------------------------------
   const today = useToday();
   const sorted = useMemo(() => {
-    const rank = (t: Todo) => {
-      if (t.done && !justDone.has(t.id)) return 3;
-      if (!t.dueDate) return 2;
-      return 1;
-    };
-    return [...todos].sort((a, b) => {
-      if (rank(a) !== rank(b)) return rank(a) - rank(b);
-      if (rank(a) === 1) return a.dueDate.localeCompare(b.dueDate);
+    // 期日順での比べ方（期日のあるもの → 期日なし。同じなら作った順）
+    const byDue = (a: Todo, b: Todo) => {
+      if (!!a.dueDate !== !!b.dueDate) return a.dueDate ? -1 : 1;
+      if (a.dueDate !== b.dueDate) return a.dueDate.localeCompare(b.dueDate);
       return a.createdAt.localeCompare(b.createdAt);
+    };
+    const isDoneRow = (t: Todo) => t.done && !justDone.has(t.id);
+    return [...todos].sort((a, b) => {
+      if (isDoneRow(a) !== isDoneRow(b)) return isDoneRow(a) ? 1 : -1;
+      if (sortMode === 'custom' && !isDoneRow(a)) {
+        if ((a.order === null) !== (b.order === null)) return a.order === null ? 1 : -1;
+        if (a.order !== null && b.order !== null && a.order !== b.order) return a.order - b.order;
+      }
+      return byDue(a, b);
     });
-  }, [todos, justDone]);
+  }, [todos, justDone, sortMode]);
   // まだやること（完了した直後の行も 0.6 秒だけここに残す）と、完了したもの
   const active = sorted.filter((t) => !t.done || justDone.has(t.id));
   const doneList = sorted.filter((t) => t.done && !justDone.has(t.id));
+  // ドラッグ中は指の動きに合わせた並び、それ以外は上の並び
+  const activeShown = dragIds
+    ? (dragIds.map((id) => active.find((t) => t.id === id)).filter(Boolean) as Todo[])
+    : active;
+
+  // ------------------------------------------------------------
+  // ドラッグ：つまみを押した瞬間（圏外なら止める）と、指を離した瞬間（保存）。
+  // 先に画面の順番を変え、保存に失敗したら元の順に戻します。
+  // ------------------------------------------------------------
+  // つまみを押したとき：圏外なら止める
+  const canStartDrag = (): boolean => !blockIfOffline();
+  // 実際に動き始めたとき：ドラッグ中に一覧を読み直して、指の下の行が入れ替わらないようにする
+  // （押しただけで動かさないと「終わり」が来ないので、印は動き始めてから付ける）
+  const onDragBegin = () => {
+    sendingRef.current = true;
+  };
+
+  const onReorder = (ids: string[]) => {
+    dragIdsRef.current = ids;
+    setDragIds(ids);
+  };
+
+  const commitOrder = async () => {
+    const ids = dragIdsRef.current;
+    dragIdsRef.current = null;
+    setDragIds(null);
+    // 仮の行（送信中）と、完了した直後の行は並び順に入れません。
+    const realIds = (ids ?? []).filter((id) => {
+      const t = todos.find((x) => x.id === id);
+      return t && !t.id.startsWith('temp-') && !t.done;
+    });
+    const before = active.filter((t) => !t.id.startsWith('temp-') && !t.done).map((t) => t.id);
+    if (!ids || realIds.join(',') === before.join(',')) {
+      sendingRef.current = false; // 動かしていない
+      return;
+    }
+    const prev = todos;
+    const orderOf = new Map(realIds.map((id, i) => [id, i + 1]));
+    setTodos((ts) => ts.map((t) => (orderOf.has(t.id) ? { ...t, order: orderOf.get(t.id)! } : t)));
+    try {
+      const res = await fetch('/api/todos/order', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ids: realIds }),
+      });
+      if (res.status === 401) {
+        setTodos(prev);
+        setBanner('ログインが切れました → 合言葉をもう一度入れてください');
+        window.location.href = '/login';
+        return;
+      }
+      if (!res.ok) throw new Error();
+    } catch {
+      setTodos(prev);
+      setBanner('並び順を保存できませんでした（通信エラー）→ もう一度動かしてください。順番は元に戻しました');
+    } finally {
+      sendingRef.current = false;
+    }
+  };
 
   // ------------------------------------------------------------
   // 完了・未完了の切り替え。先に画面を変え、失敗したら元に戻します。
@@ -329,6 +418,7 @@ export default function TodoPage() {
     if (form.id === null) {
       const temp: Todo = {
         id: 'temp-' + Date.now(),
+        order: -Date.now(), // 「自分の順」の一番上に出す（サーバーと同じ決まり）
         title,
         content,
         dueDate,
@@ -447,6 +537,7 @@ export default function TodoPage() {
         body: JSON.stringify({
           id: todo.id,
           createdAt: todo.createdAt,
+          order: todo.order, // 元の並び順に戻す
           title: todo.title,
           content: todo.content,
           dueDate: todo.dueDate,
@@ -465,17 +556,9 @@ export default function TodoPage() {
   // ------------------------------------------------------------
   // 画面
   // ------------------------------------------------------------
-  // 一覧の1行（まだやること・完了したものの両方で使う）
-  const renderRow = (t: Todo) => (
-    <motion.li
-                key={t.id}
-                layout
-                initial={{ opacity: 0, y: -8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, height: 0, marginTop: 0, marginBottom: 0 }}
-                transition={{ type: 'spring', stiffness: 400, damping: 34 }}
-                className="flex items-start gap-3 overflow-hidden rounded-xl border border-slate-200 bg-white p-3"
-              >
+  // 一覧の1行の中身（まだやること・完了したもの・ドラッグできる行で使う）
+  const rowInner = (t: Todo) => (
+    <>
               {/* 完了・未完了のチェック */}
               <button
                 type="button"
@@ -524,12 +607,50 @@ export default function TodoPage() {
                   )}
                 </div>
               </button>
-              </motion.li>
+    </>
+  );
+
+  // 期日順・完了したもの：ふつうの行
+  const renderRow = (t: Todo) => (
+    <motion.li
+      key={t.id}
+      layout
+      initial={{ opacity: 0, y: -8 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, height: 0, marginTop: 0, marginBottom: 0 }}
+      transition={{ type: 'spring', stiffness: 400, damping: 34 }}
+      className={ROW_CLASS}
+    >
+      {rowInner(t)}
+    </motion.li>
   );
 
   return (
     <main className="mx-auto min-h-dvh max-w-md bg-slate-50 px-4 pb-28 pt-6">
-      <h1 className="mb-4 text-xl font-bold text-slate-900">ToDo リスト</h1>
+      <div className="mb-4 flex items-center justify-between gap-2">
+        <h1 className="text-xl font-bold text-slate-900">ToDo リスト</h1>
+        {/* 並び方の切り替え。選んだほうを覚えます */}
+        <div role="group" aria-label="並び方" className="flex rounded-lg bg-slate-200 p-0.5 text-sm">
+          {(
+            [
+              ['due', '期日順'],
+              ['custom', '自分の順'],
+            ] as const
+          ).map(([m, label]) => (
+            <button
+              key={m}
+              type="button"
+              aria-pressed={sortMode === m}
+              onClick={() => changeSortMode(m)}
+              className={`h-10 rounded-md px-3 ${
+                sortMode === m ? 'bg-white font-semibold text-slate-900 shadow-sm' : 'text-slate-600'
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
 
       {offlineAt !== null && (
         <div
@@ -585,9 +706,27 @@ export default function TodoPage() {
               いまやることはありません
             </p>
           )}
-          <ul className="space-y-2">
-            <AnimatePresence initial={false}>{active.map(renderRow)}</AnimatePresence>
-          </ul>
+          {sortMode === 'custom' ? (
+            // 自分の順：右のつまみを持って上下に動かす
+            <Reorder.Group axis="y" values={activeShown.map((t) => t.id)} onReorder={onReorder} className="space-y-2">
+              {activeShown.map((t) => (
+                <DraggableRow
+                  key={t.id}
+                  id={t.id}
+                  canDrag={!t.done && !t.id.startsWith('temp-')}
+                  onPointerCheck={canStartDrag}
+                  onDragBegin={onDragBegin}
+                  onDragEnd={() => void commitOrder()}
+                >
+                  {rowInner(t)}
+                </DraggableRow>
+              ))}
+            </Reorder.Group>
+          ) : (
+            <ul className="space-y-2">
+              <AnimatePresence initial={false}>{active.map(renderRow)}</AnimatePresence>
+            </ul>
+          )}
 
           {/* 完了したもの。ふだんは閉じておき、押すと開く */}
           {doneList.length > 0 && (
@@ -781,6 +920,57 @@ export default function TodoPage() {
         </SheetContent>
       </Sheet>
     </main>
+  );
+}
+
+// 行の見た目（ふつうの行とドラッグできる行で同じ）
+const ROW_CLASS = 'flex items-start gap-3 overflow-hidden rounded-xl border border-slate-200 bg-white p-3';
+
+// ドラッグできる1行。行のどこでも動くと、スマホで画面を上下に動かすときに行まで動いてしまうので、
+// 右の「つまみ（⋮⋮）」を押したときだけ動かします（dragListener={false} と dragControls）。
+function DraggableRow({
+  id,
+  canDrag,
+  onPointerCheck,
+  onDragBegin,
+  onDragEnd,
+  children,
+}: {
+  id: string;
+  canDrag: boolean;
+  onPointerCheck: () => boolean; // つまみを押したとき。false なら動かさない（圏外など）
+  onDragBegin: () => void; // 実際に動き始めたとき
+  onDragEnd: () => void;
+  children: React.ReactNode;
+}) {
+  const controls = useDragControls();
+  return (
+    <Reorder.Item
+      value={id}
+      dragListener={false}
+      dragControls={controls}
+      onDragStart={onDragBegin}
+      onDragEnd={onDragEnd}
+      whileDrag={{ scale: 1.03, boxShadow: '0 10px 24px rgba(15, 23, 42, 0.18)', zIndex: 10 }}
+      style={{ position: 'relative' }}
+      className={ROW_CLASS}
+    >
+      {children}
+      {canDrag && (
+        <button
+          type="button"
+          aria-label="つまんで上下に動かすと並び替え"
+          onPointerDown={(e) => {
+            if (!onPointerCheck()) return;
+            controls.start(e);
+          }}
+          // touch-none：つまみの上では画面のスクロールをさせない（指の動きをドラッグに使う）
+          className="-my-1 -mr-1 flex h-11 w-11 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-slate-400 active:cursor-grabbing"
+        >
+          <GripVertical className="h-5 w-5" />
+        </button>
+      )}
+    </Reorder.Item>
   );
 }
 
