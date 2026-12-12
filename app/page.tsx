@@ -117,24 +117,10 @@ export default function TodoPage() {
   // ------------------------------------------------------------
   const load = useCallback(
     async (retried = false) => {
+      // ① 通信そのもの。ここで失敗したときだけ「圏外」とみなします。
+      let res: Response;
       try {
-        const res = await fetch('/api/todos', { cache: 'no-store' });
-        if (res.status === 401) {
-          setBanner('ログインが切れました → 合言葉をもう一度入れてください');
-          setLoading(false);
-          return;
-        }
-        const data = (await res.json()) as ListResponse;
-        setTodos(data.todos ?? []);
-        setMode(data.mode);
-        if (data.mode === 'error' && data.message) setBanner(data.message);
-        else if (data.mode === 'trial') setBanner('お試しモード（保存されません）');
-        else setBanner(null);
-        // 読めた一覧を、圏外のときのために保存します。
-        if (data.mode !== 'error') saveListCache(data.todos ?? []);
-        lastLoadedAtRef.current = Date.now();
-        setOfflineAt(null);
-        setOfflineAlert(false);
+        res = await fetch('/api/todos', { cache: 'no-store' });
       } catch {
         // 通信できない（圏外など）。最後に読めた一覧があれば、それを出します。
         const cache = readListCache();
@@ -145,18 +131,65 @@ export default function TodoPage() {
         } else {
           setBanner('圏外のため一覧を読めません → 電波の良い所で開き直してください');
         }
+        setLoading(false);
         // 失敗したら 1 秒後に 1 回だけやり直します。
         if (!retried) {
           setTimeout(() => {
             void load(true);
           }, 1000);
         }
+        return;
+      }
+
+      // ② 返事が届いた（電波はある）。ここからの失敗はサーバー側の問題として知らせます。
+      setOfflineAt(null);
+      setOfflineAlert(false);
+      try {
+        if (res.status === 401) {
+          // ログイン切れ：スマホに置いた一覧も消します（ログインしていない人に見せないため）。
+          try {
+            localStorage.removeItem(LIST_CACHE_KEY);
+          } catch {
+            // 消せない設定のブラウザでも続けます。
+          }
+          setTodos([]);
+          setMode(null);
+          setBanner('ログインが切れました → 合言葉をもう一度入れてください');
+          return;
+        }
+        const data = (await res.json().catch(() => null)) as (ListResponse & { message?: string }) | null;
+        if (!res.ok || !data || !Array.isArray(data.todos)) {
+          // サーバーのエラー（スプレッドシートを開けない・時間切れなど）。一覧は今のまま残します。
+          setBanner(
+            data && typeof data.message === 'string'
+              ? data.message
+              : '一覧を読み込めませんでした（サーバーのエラー）→ 少し時間をおいて画面を開き直してください'
+          );
+          return;
+        }
+        setTodos(data.todos);
+        setMode(data.mode);
+        if (data.mode === 'error' && data.message) setBanner(data.message);
+        else if (data.mode === 'trial') setBanner('お試しモード（保存されません）');
+        else setBanner(null);
+        lastLoadedAtRef.current = Date.now();
       } finally {
         setLoading(false);
       }
     },
     []
   );
+
+  // ----------------------------------------------------------
+  // 一覧が変わるたびに、圏外のときのために保存し直します。
+  // （登録・完了・削除のあとも、すぐ圏外の一覧に入るように）
+  // 圏外で表示しているとき・ログインしていないとき・仮の行（送信中）は保存しません。
+  // ----------------------------------------------------------
+  useEffect(() => {
+    if (loading || offlineAt !== null) return;
+    if (mode !== 'sheets' && mode !== 'trial') return;
+    saveListCache(todos.filter((t) => !t.id.startsWith('temp-')));
+  }, [todos, mode, offlineAt, loading]);
 
   useEffect(() => {
     void load();
