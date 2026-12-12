@@ -29,3 +29,8 @@ export const ENV_SESSION_SECRET = 'SESSION_SECRET'; // Cookie の署名に使う
 // ログインの Cookie。
 export const SESSION_COOKIE = 'todo_session'; // Cookie の名前
 export const SESSION_DAYS = 30; // Cookie の有効期間（日）
+
+// 圏外でも一覧を見られるように、最後に読めた一覧をブラウザ（localStorage）に置くときの名前。
+export const LIST_CACHE_KEY = 'todo_list_cache_v1';
+// 「ホーム画面に追加」の案内を × で消したことを覚える名前。
+export const INSTALL_HINT_KEY = 'todo_install_hint_closed';
