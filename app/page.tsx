@@ -51,7 +51,8 @@ function readListCache(): ListCache | null {
     if (!raw) return null;
     const data = JSON.parse(raw) as ListCache;
     if (typeof data.savedAt !== 'number' || !Array.isArray(data.todos)) return null;
-    return data;
+    // 前の版で保存した一覧には「並び順」の欄が無いので、「なし（null）」にそろえます。
+    return { ...data, todos: data.todos.map((t) => ({ ...t, order: t.order ?? null })) };
   } catch {
     return null;
   }
@@ -86,7 +87,9 @@ export default function TodoPage() {
   // 完了にした直後の行（☑ を少し見せてから「完了したもの」にしまうため）
   const [justDone, setJustDone] = useState<Set<string>>(new Set());
   const [showDone, setShowDone] = useState(false); // 「完了したもの」を開いているか
-  const sendingRef = useRef(false); // いま送信中かどうか（読み直しを止めるのに使う）
+  // いま送信中・ドラッグ中の操作の数（0 のときだけ一覧を読み直す）。
+  // 操作ごとに +1、終わったら -1。1つの印を共有すると、先に終わった操作が印を外してしまうため数で数えます。
+  const sendingRef = useRef(0);
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   // 圏外のとき：表示している一覧を保存した時刻（つながっているときは null）
   const [offlineAt, setOfflineAt] = useState<number | null>(null);
@@ -206,7 +209,7 @@ export default function TodoPage() {
   // ----------------------------------------------------------
   useEffect(() => {
     const onVisible = () => {
-      if (document.visibilityState === 'visible' && !sendingRef.current) {
+      if (document.visibilityState === 'visible' && sendingRef.current === 0) {
         void load();
       }
     };
@@ -221,7 +224,7 @@ export default function TodoPage() {
   useEffect(() => {
     const onOffline = () => setOfflineAt((v) => v ?? lastLoadedAtRef.current ?? Date.now());
     const onOnline = () => {
-      if (!sendingRef.current) void load();
+      if (sendingRef.current === 0) void load();
     };
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
@@ -292,8 +295,9 @@ export default function TodoPage() {
     return [...todos].sort((a, b) => {
       if (isDoneRow(a) !== isDoneRow(b)) return isDoneRow(a) ? 1 : -1;
       if (sortMode === 'custom' && !isDoneRow(a)) {
-        if ((a.order === null) !== (b.order === null)) return a.order === null ? 1 : -1;
-        if (a.order !== null && b.order !== null && a.order !== b.order) return a.order - b.order;
+        // == null：null と undefined（欄が無い）の両方を「並び順なし」とみなす
+        if ((a.order == null) !== (b.order == null)) return a.order == null ? 1 : -1;
+        if (a.order != null && b.order != null && a.order !== b.order) return a.order - b.order;
       }
       return byDue(a, b);
     });
@@ -315,7 +319,7 @@ export default function TodoPage() {
   // 実際に動き始めたとき：ドラッグ中に一覧を読み直して、指の下の行が入れ替わらないようにする
   // （押しただけで動かさないと「終わり」が来ないので、印は動き始めてから付ける）
   const onDragBegin = () => {
-    sendingRef.current = true;
+    sendingRef.current += 1; // 指を離したあと commitOrder で -1
   };
 
   const onReorder = (ids: string[]) => {
@@ -334,10 +338,13 @@ export default function TodoPage() {
     });
     const before = active.filter((t) => !t.id.startsWith('temp-') && !t.done).map((t) => t.id);
     if (!ids || realIds.join(',') === before.join(',')) {
-      sendingRef.current = false; // 動かしていない
+      sendingRef.current = Math.max(0, sendingRef.current - 1); // 動かしていない
       return;
     }
-    const prev = todos;
+    // 失敗したときに戻すのは「並び順」だけ（送っている間に押した ☑ などは消さない）
+    const prevOrder = new Map(todos.map((t) => [t.id, t.order]));
+    const rollbackOrder = () =>
+      setTodos((ts) => ts.map((t) => (prevOrder.has(t.id) ? { ...t, order: prevOrder.get(t.id) ?? null } : t)));
     const orderOf = new Map(realIds.map((id, i) => [id, i + 1]));
     setTodos((ts) => ts.map((t) => (orderOf.has(t.id) ? { ...t, order: orderOf.get(t.id)! } : t)));
     try {
@@ -347,17 +354,28 @@ export default function TodoPage() {
         body: JSON.stringify({ ids: realIds }),
       });
       if (res.status === 401) {
-        setTodos(prev);
+        rollbackOrder();
         setBanner('ログインが切れました → 合言葉をもう一度入れてください');
         window.location.href = '/login';
         return;
       }
+      if (res.status === 400) {
+        // 別の端末で消されたやることが混ざっていた、など。サーバーの文を出し、一覧を最新にします。
+        const data = await res.json().catch(() => ({}));
+        rollbackOrder();
+        // 先に読み直してから文を出す（読み直しが成功すると、お知らせを消してしまうため）
+        await load();
+        setBanner(
+          `${typeof data.message === 'string' ? data.message : '並び順を保存できませんでした'} → 一覧を最新にしました。もう一度動かしてください`
+        );
+        return;
+      }
       if (!res.ok) throw new Error();
     } catch {
-      setTodos(prev);
+      rollbackOrder();
       setBanner('並び順を保存できませんでした（通信エラー）→ もう一度動かしてください。順番は元に戻しました');
     } finally {
-      sendingRef.current = false;
+      sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
   };
 
@@ -367,7 +385,12 @@ export default function TodoPage() {
   const toggleDone = async (todo: Todo) => {
     if (blockIfOffline()) return;
     const prev = todos;
-    setTodos((ts) => ts.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)));
+    // 完了したものを未完了に戻すときは「自分の順」の一番上に入れます
+    // （完了している間にほかの行を並べ替えていると、古い番号ではどこに出るか分からないため）
+    const backOrder = todo.done ? -Date.now() : undefined;
+    setTodos((ts) =>
+      ts.map((t) => (t.id === todo.id ? { ...t, done: !t.done, ...(backOrder !== undefined ? { order: backOrder } : {}) } : t))
+    );
     if (!todo.done) {
       // ☑ と取り消し線を 0.6 秒見せてから、「完了したもの」にしまいます（押せたことが分かるように）
       setJustDone((s) => new Set(s).add(todo.id));
@@ -379,12 +402,12 @@ export default function TodoPage() {
         });
       }, 600);
     }
-    sendingRef.current = true;
+    sendingRef.current += 1;
     try {
       const res = await fetch(`/api/todos/${todo.id}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ done: !todo.done }),
+        body: JSON.stringify(backOrder !== undefined ? { done: false, order: backOrder } : { done: true }),
       });
       if (res.status === 401) {
         setTodos(prev);
@@ -399,7 +422,7 @@ export default function TodoPage() {
       setTodos(prev);
       setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
     } finally {
-      sendingRef.current = false;
+      sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
   };
 
@@ -434,7 +457,7 @@ export default function TodoPage() {
     }
     setSheetOpen(false);
     setConfirmOverdue(false);
-    sendingRef.current = true;
+    sendingRef.current += 1;
 
     try {
       const res = form.id === null
@@ -466,7 +489,7 @@ export default function TodoPage() {
           : '保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました'
       );
     } finally {
-      sendingRef.current = false;
+      sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
   };
 
@@ -480,7 +503,7 @@ export default function TodoPage() {
     setTodos((ts) => ts.filter((t) => t.id !== id));
     setConfirmDelete(null);
     setSheetOpen(false); // 削除したら編集シートも閉じます
-    sendingRef.current = true;
+    sendingRef.current += 1;
     try {
       const res = await fetch(`/api/todos/${id}`, { method: 'DELETE' });
       if (res.status === 401) {
@@ -495,7 +518,7 @@ export default function TodoPage() {
       setTodos(prev);
       setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
     } finally {
-      sendingRef.current = false;
+      sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
   };
 
@@ -509,7 +532,7 @@ export default function TodoPage() {
       const todo = state.todo;
       const prev = todos;
       setTodos((ts) => ts.map((t) => (t.id === todo.id ? { ...t, done: false } : t)));
-      sendingRef.current = true;
+      sendingRef.current += 1;
       try {
         const res = await fetch(`/api/todos/${todo.id}`, {
           method: 'PATCH',
@@ -521,7 +544,7 @@ export default function TodoPage() {
         setTodos(prev);
         setBanner('元に戻せませんでした（通信エラー）→ 電波の良い所でもう一度お試しください');
       } finally {
-        sendingRef.current = false;
+        sendingRef.current = Math.max(0, sendingRef.current - 1);
       }
       return;
     }
@@ -529,7 +552,7 @@ export default function TodoPage() {
     const todo = state.todo;
     const prev = todos;
     setTodos((ts) => [...ts, { ...todo, done: false }]);
-    sendingRef.current = true;
+    sendingRef.current += 1;
     try {
       const res = await fetch('/api/todos', {
         method: 'POST',
@@ -549,7 +572,7 @@ export default function TodoPage() {
       setTodos(prev);
       setBanner('元に戻せませんでした（通信エラー）→ 電波の良い所でもう一度お試しください');
     } finally {
-      sendingRef.current = false;
+      sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
   };
 

@@ -288,7 +288,7 @@ export async function addTodo(input: {
 
 export async function updateTodo(
   id: string,
-  patch: { title?: string; content?: string; dueDate?: string; done?: boolean }
+  patch: { title?: string; content?: string; dueDate?: string; done?: boolean; order?: number }
 ): Promise<Todo | null> {
   const mode = getStoreMode();
   if (mode === 'trial') {
@@ -298,6 +298,7 @@ export async function updateTodo(
     if (patch.content !== undefined) t.content = patch.content;
     if (patch.dueDate !== undefined) t.dueDate = patch.dueDate;
     if (patch.done !== undefined) t.done = patch.done;
+    if (patch.order !== undefined) t.order = patch.order;
     t.updatedAt = nowString();
     return t;
   }
@@ -325,6 +326,7 @@ export async function updateTodo(
       content: patch.content !== undefined ? patch.content : current.content,
       dueDate: patch.dueDate !== undefined ? patch.dueDate : current.dueDate,
       done: patch.done !== undefined ? patch.done : current.done,
+      order: patch.order !== undefined ? patch.order : current.order,
       updatedAt: nowString(),
     };
     await sheets.spreadsheets.values.update({
@@ -332,7 +334,7 @@ export async function updateTodo(
       range: `${SHEET_NAME}!A${row}`,
       // RAW：入れた文字をそのまま保存する（「=」で始まるタイトルが計算式にならないように）
       valueInputOption: 'RAW',
-      requestBody: { values: [[next.id, next.title, next.content, next.dueDate, next.done ? DONE_MARK : '', next.createdAt, next.updatedAt]] },
+      requestBody: { values: [[next.id, next.title, next.content, next.dueDate, next.done ? DONE_MARK : '', next.createdAt, next.updatedAt, next.order === null ? '' : String(next.order)]] },
     });
     return next;
   } catch (e) {
@@ -410,18 +412,33 @@ export async function reorderTodos(ids: string[]): Promise<void> {
       throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
     }
   }
+  // 行番号で書くので、読んでから書くまでの間に別の端末で行が消されると、1行ずつずれて別のやることに書いてしまう。
+  // そこで、書いたあとに ID と行の対応をもう一度読み、変わっていたら新しい行番号で書き直す（2回まで）。
+  // （Google スプレッドシートには「読んで書く」を一度に行う仕組みが無いため、確かめ直しで防ぐ）
   try {
-    await sheets.spreadsheets.values.batchUpdate({
-      spreadsheetId: sheetId,
-      requestBody: {
-        valueInputOption: 'RAW',
-        data: ids.map((id, i) => ({
-          range: `${SHEET_NAME}!${ORDER_COLUMN}${rowsOfId.get(id)}`,
-          values: [[String(i + 1)]],
-        })),
-      },
-    });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: sheetId,
+        requestBody: {
+          valueInputOption: 'RAW',
+          data: ids.map((id, i) => ({
+            range: `${SHEET_NAME}!${ORDER_COLUMN}${rowsOfId.get(id)}`,
+            values: [[String(i + 1)]],
+          })),
+        },
+      });
+      const again = await sheets.spreadsheets.values.get({ spreadsheetId: sheetId, range: `${SHEET_NAME}!A2:A` });
+      const now = new Map((again.data.values ?? []).map((r, i) => [String(r[0] ?? ''), i + 2]));
+      const moved = ids.some((id) => now.get(id) !== rowsOfId.get(id));
+      if (!moved) return;
+      // 書いている間に行が動いた。消えたものがあれば知らせ、無ければ新しい行番号で書き直す。
+      if (ids.some((id) => !now.has(id))) {
+        throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
+      }
+      rowsOfId = now;
+    }
   } catch (e) {
+    if (e instanceof TodoStoreError) throw e;
     throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
   }
 }
