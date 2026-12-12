@@ -2,8 +2,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
-import { Check, ChevronDown, Plus, Square, Undo2 } from 'lucide-react';
-import { CONTENT_MAX, TITLE_MAX } from '@/lib/config';
+import { Check, ChevronDown, Plus, Square, Undo2, WifiOff, X } from 'lucide-react';
+import { CONTENT_MAX, INSTALL_HINT_KEY, LIST_CACHE_KEY, TITLE_MAX } from '@/lib/config';
 import {
   Sheet,
   SheetContent,
@@ -31,6 +31,48 @@ type UndoState =
 // 空欄の入力フォーム（新規登録のときの初期状態）
 const emptyForm: FormState = { id: null, title: '', content: '', dueDate: '' };
 
+// ------------------------------------------------------------
+// 圏外用の保存（localStorage）。最後に読めた一覧と、その時刻を置きます。
+// ------------------------------------------------------------
+type ListCache = { savedAt: number; todos: Todo[] };
+
+function saveListCache(todos: Todo[]) {
+  try {
+    const data: ListCache = { savedAt: Date.now(), todos };
+    localStorage.setItem(LIST_CACHE_KEY, JSON.stringify(data));
+  } catch {
+    // 保存できない設定のブラウザ（プライベートモードなど）でも、ふだんの使い方は変わりません。
+  }
+}
+
+function readListCache(): ListCache | null {
+  try {
+    const raw = localStorage.getItem(LIST_CACHE_KEY);
+    if (!raw) return null;
+    const data = JSON.parse(raw) as ListCache;
+    if (typeof data.savedAt !== 'number' || !Array.isArray(data.todos)) return null;
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+// 「12/12 18:30」の形（日本時間）
+function formatSavedAt(ms: number): string {
+  const p = new Intl.DateTimeFormat('ja-JP', {
+    timeZone: 'Asia/Tokyo',
+    month: 'numeric',
+    day: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+  }).formatToParts(new Date(ms));
+  const g = (t: string) => p.find((x) => x.type === t)?.value ?? '';
+  return `${g('month')}/${g('day')} ${g('hour')}:${g('minute')}`;
+}
+
+const OFFLINE_BLOCK_MESSAGE = '圏外のため変更できません → 電波の良い所でもう一度押してください';
+
 export default function TodoPage() {
   const [todos, setTodos] = useState<Todo[]>([]);
   const [mode, setMode] = useState<ListResponse['mode'] | null>(null);
@@ -46,6 +88,22 @@ export default function TodoPage() {
   const [showDone, setShowDone] = useState(false); // 「完了したもの」を開いているか
   const sendingRef = useRef(false); // いま送信中かどうか（読み直しを止めるのに使う）
   const undoTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  // 圏外のとき：表示している一覧を保存した時刻（つながっているときは null）
+  const [offlineAt, setOfflineAt] = useState<number | null>(null);
+  const lastLoadedAtRef = useRef<number | null>(null); // 最後に一覧を読めた時刻
+  const [offlineAlert, setOfflineAlert] = useState(false); // 「圏外のため変更できません」を出しているか
+  const offlineAlertTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [showInstallHint, setShowInstallHint] = useState(false); // 「ホーム画面に追加」の案内
+
+  // 圏外なら「変更できません」を4秒出して true を返します。変更の操作の最初に呼びます。
+  const blockIfOffline = useCallback((): boolean => {
+    const offline = offlineAt !== null || (typeof navigator !== 'undefined' && navigator.onLine === false);
+    if (!offline) return false;
+    setOfflineAlert(true);
+    if (offlineAlertTimerRef.current) clearTimeout(offlineAlertTimerRef.current);
+    offlineAlertTimerRef.current = setTimeout(() => setOfflineAlert(false), 4000);
+    return true;
+  }, [offlineAt]);
 
   // 「元に戻す」バーを 5 秒間だけ出します。
   const showUndo = useCallback((state: UndoState) => {
@@ -72,8 +130,21 @@ export default function TodoPage() {
         if (data.mode === 'error' && data.message) setBanner(data.message);
         else if (data.mode === 'trial') setBanner('お試しモード（保存されません）');
         else setBanner(null);
+        // 読めた一覧を、圏外のときのために保存します。
+        if (data.mode !== 'error') saveListCache(data.todos ?? []);
+        lastLoadedAtRef.current = Date.now();
+        setOfflineAt(null);
+        setOfflineAlert(false);
       } catch {
-        setBanner('一覧を読み込めませんでした（通信エラー）→ 電波の良い所で画面を開き直してください');
+        // 通信できない（圏外など）。最後に読めた一覧があれば、それを出します。
+        const cache = readListCache();
+        if (cache) {
+          setTodos(cache.todos);
+          setOfflineAt(cache.savedAt);
+          setBanner(null);
+        } else {
+          setBanner('圏外のため一覧を読めません → 電波の良い所で開き直してください');
+        }
         // 失敗したら 1 秒後に 1 回だけやり直します。
         if (!retried) {
           setTimeout(() => {
@@ -105,6 +176,49 @@ export default function TodoPage() {
     return () => document.removeEventListener('visibilitychange', onVisible);
   }, [load]);
 
+  // ----------------------------------------------------------
+  // 電波が切れたら「圏外」のお知らせを出し、戻ったら自動で読み直します。
+  // （「読み直す」ボタンは作らない：押し忘れると古いままになるため）
+  // ----------------------------------------------------------
+  useEffect(() => {
+    const onOffline = () => setOfflineAt((v) => v ?? lastLoadedAtRef.current ?? Date.now());
+    const onOnline = () => {
+      if (!sendingRef.current) void load();
+    };
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [load]);
+
+  // ----------------------------------------------------------
+  // 「ホーム画面に追加」の案内。スマホのブラウザで開いていて、まだ × で消していないときだけ出します。
+  // ----------------------------------------------------------
+  useEffect(() => {
+    const standalone =
+      window.matchMedia('(display-mode: standalone)').matches ||
+      (navigator as Navigator & { standalone?: boolean }).standalone === true;
+    const touch = window.matchMedia('(pointer: coarse)').matches;
+    let closed = false;
+    try {
+      closed = localStorage.getItem(INSTALL_HINT_KEY) === '1';
+    } catch {
+      closed = false;
+    }
+    setShowInstallHint(!standalone && touch && !closed);
+  }, []);
+
+  const closeInstallHint = () => {
+    setShowInstallHint(false);
+    try {
+      localStorage.setItem(INSTALL_HINT_KEY, '1');
+    } catch {
+      // 覚えられなくても、この画面では消えます。
+    }
+  };
+
   // ------------------------------------------------------------
   // 並び替え: 期日の近い順 → 期日なし → 完了は一番下。表示用にだけ使います。
   // ------------------------------------------------------------
@@ -129,6 +243,7 @@ export default function TodoPage() {
   // 完了・未完了の切り替え。先に画面を変え、失敗したら元に戻します。
   // ------------------------------------------------------------
   const toggleDone = async (todo: Todo) => {
+    if (blockIfOffline()) return;
     const prev = todos;
     setTodos((ts) => ts.map((t) => (t.id === todo.id ? { ...t, done: !t.done } : t)));
     if (!todo.done) {
@@ -171,6 +286,7 @@ export default function TodoPage() {
   // ------------------------------------------------------------
   const save = async () => {
     if (!form.title.trim()) return;
+    if (blockIfOffline()) return;
     const prev = todos;
     const title = form.title.trim();
     const content = form.content.trim();
@@ -235,6 +351,7 @@ export default function TodoPage() {
   // 削除。先に画面から消し、失敗したら元に戻します。
   // ------------------------------------------------------------
   const remove = async (id: string) => {
+    if (blockIfOffline()) return;
     const prev = todos;
     const removed = todos.find((t) => t.id === id);
     setTodos((ts) => ts.filter((t) => t.id !== id));
@@ -263,6 +380,7 @@ export default function TodoPage() {
   // 「元に戻す」。完了 → 未完了に戻す、削除 → 同じ ID・作成日時で作り直す。
   // ------------------------------------------------------------
   const undoAction = async (state: UndoState) => {
+    if (blockIfOffline()) return;
     setUndo(null);
     if (state.kind === 'done') {
       const todo = state.todo;
@@ -345,6 +463,7 @@ export default function TodoPage() {
               <button
                 type="button"
                 onClick={() => {
+                  if (blockIfOffline()) return;
                   setForm({ id: t.id, title: t.title, content: t.content, dueDate: t.dueDate });
                   setSheetOpen(true);
                 }}
@@ -378,6 +497,38 @@ export default function TodoPage() {
   return (
     <main className="mx-auto min-h-dvh max-w-md bg-slate-50 px-4 pb-28 pt-6">
       <h1 className="mb-4 text-xl font-bold text-slate-900">ToDo リスト</h1>
+
+      {offlineAt !== null && (
+        <div
+          role="status"
+          className="mb-4 flex items-start gap-2 rounded-lg border border-slate-300 bg-slate-100 px-3 py-2 text-sm text-slate-700"
+        >
+          <WifiOff className="mt-0.5 h-4 w-4 shrink-0" />
+          <span>圏外です。{formatSavedAt(offlineAt)} の一覧を表示しています（変更はできません）</span>
+        </div>
+      )}
+
+      {offlineAlert && (
+        <div role="alert" className="mb-4 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-sm text-red-700">
+          {OFFLINE_BLOCK_MESSAGE}
+        </div>
+      )}
+
+      {showInstallHint && (
+        <div className="mb-4 flex items-start gap-2 rounded-lg border border-blue-200 bg-blue-50 px-3 py-2 text-sm text-blue-900">
+          <p className="flex-1">
+            ホーム画面に追加すると、1タップで開けます（iPhone：共有ボタン →「ホーム画面に追加」／Android：︙ →「ホーム画面に追加」）
+          </p>
+          <button
+            type="button"
+            aria-label="案内を閉じる"
+            onClick={closeInstallHint}
+            className="-m-2 flex h-11 w-11 shrink-0 items-center justify-center text-blue-700"
+          >
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+      )}
 
       {banner && (
         <div
@@ -453,6 +604,7 @@ export default function TodoPage() {
           <Button
             type="button"
             onClick={() => {
+              if (blockIfOffline()) return;
               setForm(emptyForm);
               setSheetOpen(true);
             }}

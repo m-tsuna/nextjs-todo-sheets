@@ -1,10 +1,11 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
+import { LIST_CACHE_KEY } from '@/lib/config';
 
 // 合言葉を入れてログインする画面です。
 // 合言葉が合えば、ToDo の一覧（/）へ進めます。
@@ -13,6 +14,15 @@ export default function LoginPage() {
   const [password, setPassword] = useState('');
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
+
+  // ログイン画面に来たら、圏外用にスマホへ置いた一覧を消します（ログインしていない人に見せないため）。
+  useEffect(() => {
+    try {
+      localStorage.removeItem(LIST_CACHE_KEY);
+    } catch {
+      // 消せない設定のブラウザでも、ログインはできます。
+    }
+  }, []);
 
   const submit = async () => {
     if (!password || submitting) return;
