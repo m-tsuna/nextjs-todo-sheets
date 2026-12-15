@@ -84,11 +84,19 @@ function stepOnce(date: string, kind: RepeatKind, baseDay: number): string {
   return toStr(new Date(Date.UTC(y, m, day)));
 }
 
-// 次の期日を返します。
+// 「YYYY-MM-DD」の形で、本当にある日付なら true（シートに手で「2026/12/20」と書かれた場合などに備える）
+export function isValidDate(s: unknown): s is string {
+  if (typeof s !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = toDate(s);
+  return !Number.isNaN(d.getTime()) && toStr(d) === s;
+}
+
+// 次の期日を返します。期日や今日の形が正しくなければ null（計算しない）。
 // - もとの期日から1回分進めます
 // - それでも今日より前なら、今日以降になるまで進めます（毎日のものを3日ためて完了しても、次は今日か明日）
 // baseDay：毎月・毎年の「もとの日」。分からなければ期日の日を使います
-export function nextDueDate(dueDate: string, kind: RepeatKind, baseDay: number | null, today: string): string {
+export function nextDueDate(dueDate: string, kind: RepeatKind, baseDay: number | null, today: string): string | null {
+  if (!isValidDate(dueDate) || !isValidDate(today)) return null;
   const base = baseDay ?? dayOf(dueDate);
   let d = stepOnce(dueDate, kind, base);
   // 期日がとても古くても止まるよう、回数に上限を付けます（毎日で約27年分）

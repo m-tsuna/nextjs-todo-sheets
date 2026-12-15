@@ -9,7 +9,7 @@
 //   「お試しモード」で動かします。※本番ビルドでは使えません。
 
 import { google } from 'googleapis';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import {
   DONE_MARK,
   ENV_SERVICE_ACCOUNT,
@@ -233,7 +233,14 @@ async function readAll(): Promise<Todo[]> {
     range: `${SHEET_NAME}!A2:${LAST_COLUMN}`,
   });
   const rows = res.data.values ?? [];
-  return rows.map(rowToTodo);
+  // 同じ ID の行が2つあれば、上の1つだけを出します。
+  // （スマホとパソコンでほぼ同時に完了を押すと、同じ ID の次の回が2行できることがあるため。削除のときは両方消します）
+  const seen = new Set<string>();
+  return rows.map(rowToTodo).filter((t) => {
+    if (seen.has(t.id)) return false;
+    seen.add(t.id);
+    return true;
+  });
 }
 
 // ID で行を探し、その行番号（1 行目の見出しを 1 と数える）を返します。
@@ -248,6 +255,14 @@ async function findRow(sheets: ReturnType<typeof getSheets>, sheetId: string, id
     throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
   }
   return idx + 2; // 2 行目が配列の 0 番目なので、行番号に直すと +2
+}
+
+// 繰り返しの次の回の ID。元の行の ID と期日から、毎回同じ 8 文字（数字）を作ります。
+// 同じ回を2回完了にしても（通信が切れてやり直した・2台でほぼ同時に押した）同じ ID になるので、
+// 「もうあるか」を確かめて、次の回が2つできるのを防げます。
+function nextIdFor(id: string, dueDate: string): string {
+  const hex = createHash('sha256').update(`${id}:${dueDate}`).digest('hex');
+  return String(parseInt(hex.slice(0, 12), 16) % 10 ** ID_LENGTH).padStart(ID_LENGTH, '0');
 }
 
 // ID が重ならない 8 文字を作ります。
@@ -274,6 +289,8 @@ export async function addTodo(input: {
   order?: number | null; // 同じく、元と同じ並び順
   repeat?: RepeatKind | ''; // 繰り返し（なしは空文字）
   repeatDay?: number | null; // 毎月・毎年の「もとの日」（元に戻すとき。省くと期日の日）
+  done?: boolean; // 元に戻すとき：完了していたものは完了のまま戻す
+  nextId?: string; // 元に戻すとき：作ってあった次の回の ID
 }): Promise<Todo> {
   const mode = getStoreMode();
   const now = nowString();
@@ -284,7 +301,7 @@ export async function addTodo(input: {
     title: input.title,
     content: input.content,
     dueDate: input.dueDate,
-    done: false,
+    done: input.done ?? false,
     createdAt: input.createdAt || now,
     updatedAt: now,
     // 新しく登録したものは「自分の順」の一番上に入れます。
@@ -293,7 +310,7 @@ export async function addTodo(input: {
     order: input.order !== undefined ? input.order : -Date.now(),
     repeat,
     repeatDay: needsBaseDay(repeat) ? input.repeatDay ?? dayOf(input.dueDate) : null,
-    nextId: '',
+    nextId: input.nextId ?? '',
   };
   if (mode === 'trial') {
     memoryTodos.push(todo);
@@ -370,11 +387,15 @@ export async function updateTodo(
   let createdNext: Todo | null = null;
   if (patch.done === true && !current.done && next.repeat && next.dueDate) {
     const now = nowString();
+    const nextDue = nextDueDate(next.dueDate, next.repeat, next.repeatDay, todayString());
+    if (!nextDue) {
+      throw new TodoStoreError('unknown', '期日の形式が正しくないため、次の回を作れません → 期日を選び直して保存してから、もう一度押してください');
+    }
     createdNext = {
-      id: newId(),
+      id: nextIdFor(current.id, next.dueDate),
       title: next.title,
       content: next.content,
-      dueDate: nextDueDate(next.dueDate, next.repeat, next.repeatDay, todayString()),
+      dueDate: nextDue,
       done: false,
       createdAt: now,
       updatedAt: now, // 作成日時と同じ＝まだ手を付けていない印（元に戻すときに消してよいかの判断に使う）
@@ -391,13 +412,17 @@ export async function updateTodo(
   if (undoingNextId) next.nextId = '';
 
   if (mode === 'trial') {
-    if (createdNext) memoryTodos.push(createdNext);
+    if (createdNext) {
+      const existing = memoryTodos.find((x) => x.id === createdNext!.id);
+      if (existing) createdNext = { ...existing };
+      else memoryTodos.push(createdNext);
+    }
     const t = memoryTodos.find((x) => x.id === id)!;
     Object.assign(t, next);
     let removedNextId: string | null = null;
     if (undoingNextId) {
       const idx = memoryTodos.findIndex((x) => x.id === undoingNextId);
-      if (idx !== -1 && isUntouched(memoryTodos[idx])) {
+      if (idx !== -1 && isUntouched(memoryTodos[idx], current)) {
         memoryTodos.splice(idx, 1);
         removedNextId = undoingNextId;
       }
@@ -408,7 +433,17 @@ export async function updateTodo(
   const { sheetId, sheets } = await connect();
   // 次の回を先に書き足し、そのあとで元の行を「済」にします。
   // 逆の順だと、途中で失敗したときに「済になったのに次の回が無い」（繰り返しが途切れる）になるためです。
-  if (createdNext) await appendRow(createdNext);
+  // 同じ ID の次の回がもうあれば（前に途中で失敗した・別の端末で同時に押した）、書き足さずにそれを使います。
+  let appended = false;
+  if (createdNext) {
+    const existing = await readRowById(sheets, sheetId, createdNext.id);
+    if (existing) {
+      createdNext = existing;
+    } else {
+      await appendRow(createdNext);
+      appended = true;
+    }
+  }
   try {
     await sheets.spreadsheets.values.update({
       spreadsheetId: sheetId,
@@ -419,7 +454,7 @@ export async function updateTodo(
     });
   } catch (e) {
     // 元の行を書けなかった。書き足した次の回を消して、何も変わらなかった状態に戻します。
-    if (createdNext) await deleteTodo(createdNext.id).catch(() => undefined);
+    if (createdNext && appended) await deleteTodo(createdNext.id).catch(() => undefined);
     throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
   }
 
@@ -432,7 +467,7 @@ export async function updateTodo(
         spreadsheetId: sheetId,
         range: `${SHEET_NAME}!A${nRow}:${LAST_COLUMN}${nRow}`,
       });
-      if (isUntouched(rowToTodo(res.data.values?.[0] ?? [])) && (await deleteTodo(undoingNextId))) {
+      if (isUntouched(rowToTodo(res.data.values?.[0] ?? []), current) && (await deleteTodo(undoingNextId))) {
         removedNextId = undoingNextId;
       }
     } catch {
@@ -442,9 +477,35 @@ export async function updateTodo(
   return { todo: next, createdNext, removedNextId };
 }
 
-// 次の回に、まだ手を付けていないか（未完了で、作ってから一度も編集していない）
-function isUntouched(t: Todo): boolean {
-  return !t.done && t.updatedAt === t.createdAt;
+// 次の回（n）に、まだ手を付けていないか。もとの行（a）から作ったときの中身と全部同じなら true。
+// 時刻だけで見ると、並べ替え（更新日時を変えない）や、作ったのと同じ秒の編集を見落とすため、中身で比べます。
+function isUntouched(n: Todo, a: Todo): boolean {
+  const madeOn = n.createdAt.slice(0, 10); // 次の回を作った日（そのときの「今日」）
+  return (
+    !n.done &&
+    n.updatedAt === n.createdAt &&
+    n.title === a.title &&
+    n.content === a.content &&
+    n.repeat === a.repeat &&
+    n.order === a.order &&
+    !!a.repeat &&
+    n.dueDate === nextDueDate(a.dueDate, a.repeat, a.repeatDay, madeOn)
+  );
+}
+
+// ID で1行を読みます。無ければ null。
+async function readRowById(sheets: ReturnType<typeof getSheets>, sheetId: string, id: string): Promise<Todo | null> {
+  try {
+    const row = await findRow(sheets, sheetId, id);
+    const res = await sheets.spreadsheets.values.get({
+      spreadsheetId: sheetId,
+      range: `${SHEET_NAME}!A${row}:${LAST_COLUMN}${row}`,
+    });
+    return rowToTodo(res.data.values?.[0] ?? []);
+  } catch (e) {
+    if (e instanceof TodoStoreError && e.kind === 'unknown') return null; // 見つからない
+    throw e;
+  }
 }
 
 // いまの中身に変更を当てはめます。繰り返しの決まりもここで確かめます。
@@ -485,12 +546,29 @@ export async function deleteTodo(id: string): Promise<boolean> {
   const { sheetId, sheets } = await connect();
   try {
     const row = await findRow(sheets, sheetId, id);
+    const internalId = await getSheetInternalId(sheets, sheetId);
     await sheets.spreadsheets.batchUpdate({
       spreadsheetId: sheetId,
       requestBody: {
-        requests: [{ deleteDimension: { range: { sheetId: await getSheetInternalId(sheets, sheetId), dimension: 'ROWS', startIndex: row - 1, endIndex: row } } }],
+        requests: [{ deleteDimension: { range: { sheetId: internalId, dimension: 'ROWS', startIndex: row - 1, endIndex: row } } }],
       },
     });
+    // 同じ ID の行がまだあれば（同時に完了を押してできた次の回など）、それも消します。
+    // 1行ずつ、毎回探し直してから消します（行番号がずれても別の行を消さないように）。
+    for (let i = 0; i < 3; i++) {
+      let again: number;
+      try {
+        again = await findRow(sheets, sheetId, id);
+      } catch {
+        break; // もう無い
+      }
+      await sheets.spreadsheets.batchUpdate({
+        spreadsheetId: sheetId,
+        requestBody: {
+          requests: [{ deleteDimension: { range: { sheetId: internalId, dimension: 'ROWS', startIndex: again - 1, endIndex: again } } }],
+        },
+      });
+    }
     return true;
   } catch (e) {
     if (e instanceof TodoStoreError) throw e;

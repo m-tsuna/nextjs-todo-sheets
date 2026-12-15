@@ -86,6 +86,11 @@ export async function POST(req: Request) {
       id && typeof repeatDayRaw === 'number' && Number.isInteger(repeatDayRaw) && repeatDayRaw >= 1 && repeatDayRaw <= 31
         ? repeatDayRaw
         : undefined;
+    // 完了の状態と次の回の ID（元に戻すとき。完了していた繰り返しを、次の回とつながったまま戻すため）
+    const doneRaw = (body as { done?: unknown }).done;
+    const done = id && typeof doneRaw === 'boolean' ? doneRaw : undefined;
+    const nextIdRaw = (body as { nextId?: unknown }).nextId;
+    const nextId = id && typeof nextIdRaw === 'string' && idPattern.test(nextIdRaw) ? nextIdRaw : undefined;
     const todo = await addTodo({
       title,
       content,
@@ -95,6 +100,8 @@ export async function POST(req: Request) {
       order,
       repeat: repeat ?? '',
       repeatDay,
+      done,
+      nextId,
     });
     return NextResponse.json(todo, { status: 201 });
   } catch (e) {

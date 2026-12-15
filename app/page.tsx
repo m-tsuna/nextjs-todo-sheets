@@ -434,15 +434,22 @@ export default function TodoPage() {
         window.location.href = '/login';
         return;
       }
-      if (!res.ok) throw new Error();
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(typeof err.message === 'string' ? err.message : '');
+      }
       // 繰り返しのものは、サーバーが次の回を作る・消すので、その知らせを一覧に入れます。
       const data = (await res.json().catch(() => null)) as PatchResponse | null;
       applyRepeatResult(data);
       // 完了にしたときだけ「元に戻す」を出します（未完了に戻す操作では出しません）。
       if (!todo.done) showUndo({ kind: 'done', todo, nextDue: data?.createdNext?.dueDate ?? null });
-    } catch {
+    } catch (e) {
       setTodos(prev);
-      setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
+      setBanner(
+        e instanceof Error && e.message
+          ? `${e.message}。画面は元に戻しました`
+          : '保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました'
+      );
     } finally {
       sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
@@ -580,7 +587,7 @@ export default function TodoPage() {
     // 削除のやり直し。同じ ID と作成日時を渡して作り直します。
     const todo = state.todo;
     const prev = todos;
-    setTodos((ts) => [...ts, { ...todo, done: false }]);
+    setTodos((ts) => [...ts, { ...todo }]); // 完了していたものは完了のまま戻す
     sendingRef.current += 1;
     try {
       const res = await fetch('/api/todos', {
@@ -595,6 +602,8 @@ export default function TodoPage() {
           dueDate: todo.dueDate,
           repeat: todo.repeat ?? '', // 繰り返しと「もとの日」も元どおりに
           repeatDay: todo.repeatDay ?? null,
+          done: todo.done, // 完了していたものは完了のまま（未完了で戻すと、次の回と2つ並ぶため）
+          nextId: todo.nextId ?? '',
         }),
       });
       if (!res.ok) throw new Error();
@@ -620,7 +629,10 @@ export default function TodoPage() {
         : needsBaseDay(form.repeat)
           ? dayOf(form.dueDate)
           : null;
-    return { tone: 'info', text: `完了にすると、次は ${nextDueDate(form.dueDate, form.repeat, base, today)} の分ができます` };
+    const next = nextDueDate(form.dueDate, form.repeat, base, today);
+    // 期日の形がおかしいとき（シートに手で「2026/12/20」と書いた場合など）は、計算せずに知らせます
+    if (!next) return { tone: 'error', text: '期日の形式が正しくありません → 期日を選び直してください' };
+    return { tone: 'info', text: `完了にすると、次は ${next} の分ができます` };
   })();
 
   // ------------------------------------------------------------
