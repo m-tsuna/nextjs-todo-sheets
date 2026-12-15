@@ -951,13 +951,19 @@ const ROW_CLASS = 'flex items-start gap-3 overflow-hidden rounded-xl border bord
 
 // ドラッグ中だけ、画面全体で文字を選べないようにします。
 // iPhone では指を長く押すと「文字を選ぶ」動作が始まり、指を動かすと選ぶ範囲がほかの行まで広がるためです。
-// 指を離したとき（pointerup）・ドラッグが打ち切られたとき（pointercancel）に元に戻します。
-function startNoTextSelect() {
+// つまみを押した指が離れたとき（pointerup）・打ち切られたとき（pointercancel）に元に戻します。
+// ほかの指で画面を触って離しても戻さないよう、つまみを押している指の番号（pointerId）を覚えておき、
+// つまみを押している指がぜんぶ離れたときだけ戻します。
+const draggingPointers = new Set<number>();
+function startNoTextSelect(pointerId: number) {
   const root = document.documentElement;
+  draggingPointers.add(pointerId);
   root.classList.add('no-text-select');
   window.getSelection()?.removeAllRanges(); // すでに選ばれている文字があれば外す
-  const stop = () => {
-    root.classList.remove('no-text-select');
+  const stop = (e: PointerEvent) => {
+    if (e.pointerId !== pointerId) return; // ほかの指は無視する
+    draggingPointers.delete(pointerId);
+    if (draggingPointers.size === 0) root.classList.remove('no-text-select');
     window.removeEventListener('pointerup', stop);
     window.removeEventListener('pointercancel', stop);
   };
@@ -1001,7 +1007,7 @@ function DraggableRow({
           aria-label="つまんで上下に動かすと並び替え"
           onPointerDown={(e) => {
             if (!onPointerCheck()) return;
-            startNoTextSelect();
+            startNoTextSelect(e.pointerId);
             controls.start(e);
           }}
           // iPhone で長押ししたときの「コピー・調べる」のメニューを出さない
