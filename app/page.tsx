@@ -32,6 +32,9 @@ type UndoState =
   | { kind: 'done'; todo: Todo; nextDue: string | null } // 完了にした（未完了に戻せる）。nextDue は繰り返しで作った次の回の期日
   | { kind: 'delete'; todo: Todo }; // 削除した（同じ内容で作り直せる）
 
+// サーバーが返したエラーの文（利用者向けの日本語）。通信そのものの失敗と見分けるために使います。
+class ServerMessage extends Error {}
+
 // 空欄の入力フォーム（新規登録のときの初期状態）
 const emptyForm: FormState = { id: null, title: '', content: '', dueDate: '', repeat: '', orig: null };
 
@@ -436,7 +439,7 @@ export default function TodoPage() {
       }
       if (!res.ok) {
         const err = await res.json().catch(() => ({}));
-        throw new Error(typeof err.message === 'string' ? err.message : '');
+        throw new ServerMessage(typeof err.message === 'string' ? err.message : '');
       }
       // 繰り返しのものは、サーバーが次の回を作る・消すので、その知らせを一覧に入れます。
       const data = (await res.json().catch(() => null)) as PatchResponse | null;
@@ -445,8 +448,10 @@ export default function TodoPage() {
       if (!todo.done) showUndo({ kind: 'done', todo, nextDue: data?.createdNext?.dueDate ?? null });
     } catch (e) {
       setTodos(prev);
+      // サーバーが返した文（直し方つき）だけをそのまま出します。
+      // 通信が切れたときのブラウザの文（Failed to fetch など）は英語で分かりにくいので出しません。
       setBanner(
-        e instanceof Error && e.message
+        e instanceof ServerMessage && e.message
           ? `${e.message}。画面は元に戻しました`
           : '保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました'
       );
@@ -604,6 +609,7 @@ export default function TodoPage() {
           repeatDay: todo.repeatDay ?? null,
           done: todo.done, // 完了していたものは完了のまま（未完了で戻すと、次の回と2つ並ぶため）
           nextId: todo.nextId ?? '',
+          updatedAt: todo.updatedAt, // 更新日時も元どおり（次の回の「まだ手を付けていない」印を保つ）
         }),
       });
       if (!res.ok) throw new Error();

@@ -91,6 +91,10 @@ export async function POST(req: Request) {
     const done = id && typeof doneRaw === 'boolean' ? doneRaw : undefined;
     const nextIdRaw = (body as { nextId?: unknown }).nextId;
     const nextId = id && typeof nextIdRaw === 'string' && idPattern.test(nextIdRaw) ? nextIdRaw : undefined;
+    // 更新日時（元に戻すとき。次の回の「まだ手を付けていない」印＝作成日時と同じ、を保つため）
+    const updatedAtRaw = (body as { updatedAt?: unknown }).updatedAt;
+    const updatedAt =
+      id && typeof updatedAtRaw === 'string' && /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/.test(updatedAtRaw) ? updatedAtRaw : undefined;
     const todo = await addTodo({
       title,
       content,
@@ -102,6 +106,7 @@ export async function POST(req: Request) {
       repeatDay,
       done,
       nextId,
+      updatedAt,
     });
     return NextResponse.json(todo, { status: 201 });
   } catch (e) {
