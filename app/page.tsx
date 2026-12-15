@@ -949,6 +949,22 @@ export default function TodoPage() {
 // 行の見た目（ふつうの行とドラッグできる行で同じ）
 const ROW_CLASS = 'flex items-start gap-3 overflow-hidden rounded-xl border border-slate-200 bg-white p-3';
 
+// ドラッグ中だけ、画面全体で文字を選べないようにします。
+// iPhone では指を長く押すと「文字を選ぶ」動作が始まり、指を動かすと選ぶ範囲がほかの行まで広がるためです。
+// 指を離したとき（pointerup）・ドラッグが打ち切られたとき（pointercancel）に元に戻します。
+function startNoTextSelect() {
+  const root = document.documentElement;
+  root.classList.add('no-text-select');
+  window.getSelection()?.removeAllRanges(); // すでに選ばれている文字があれば外す
+  const stop = () => {
+    root.classList.remove('no-text-select');
+    window.removeEventListener('pointerup', stop);
+    window.removeEventListener('pointercancel', stop);
+  };
+  window.addEventListener('pointerup', stop);
+  window.addEventListener('pointercancel', stop);
+}
+
 // ドラッグできる1行。行のどこでも動くと、スマホで画面を上下に動かすときに行まで動いてしまうので、
 // 右の「つまみ（⋮⋮）」を押したときだけ動かします（dragListener={false} と dragControls）。
 function DraggableRow({
@@ -985,10 +1001,15 @@ function DraggableRow({
           aria-label="つまんで上下に動かすと並び替え"
           onPointerDown={(e) => {
             if (!onPointerCheck()) return;
+            startNoTextSelect();
             controls.start(e);
           }}
+          // iPhone で長押ししたときの「コピー・調べる」のメニューを出さない
+          onContextMenu={(e) => e.preventDefault()}
           // touch-none：つまみの上では画面のスクロールをさせない（指の動きをドラッグに使う）
-          className="-my-1 -mr-1 flex h-11 w-11 shrink-0 cursor-grab touch-none items-center justify-center rounded-lg text-slate-400 active:cursor-grabbing"
+          // select-none と touch-callout:none：つまみの長押しで文字の選択や長押しメニューを始めない
+          style={{ WebkitTouchCallout: 'none' }}
+          className="-my-1 -mr-1 flex h-11 w-11 shrink-0 cursor-grab touch-none select-none items-center justify-center rounded-lg text-slate-400 active:cursor-grabbing"
         >
           <GripVertical className="h-5 w-5" />
         </button>

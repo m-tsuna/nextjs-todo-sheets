@@ -80,3 +80,11 @@
     @apply bg-background text-foreground;
   }
 }
+
+/* ドラッグで並び替えている間だけ、画面全体で文字を選べないようにする（page.tsx の startNoTextSelect） */
+.no-text-select,
+.no-text-select * {
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
+}
