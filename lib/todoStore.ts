@@ -16,6 +16,7 @@ import {
   ENV_SPREADSHEET_ID,
   HEADER_ROW,
   ID_LENGTH,
+  ORDER_COLUMN,
   SHEET_NAME,
   TIME_ZONE,
 } from './config';
@@ -140,7 +141,10 @@ async function connect() {
 async function ensureSheet(sheets: ReturnType<typeof getSheets>, sheetId: string) {
   const meta = await sheets.spreadsheets.get({ spreadsheetId: sheetId });
   const found = meta.data.sheets?.some((s) => s.properties?.title === SHEET_NAME);
-  if (found) return;
+  if (found) {
+    await ensureHeader(sheets, sheetId);
+    return;
+  }
   await sheets.spreadsheets.batchUpdate({
     spreadsheetId: sheetId,
     requestBody: {
@@ -155,6 +159,31 @@ async function ensureSheet(sheets: ReturnType<typeof getSheets>, sheetId: string
   });
 }
 
+// 前からあるシートに、新しく足した列（並び順など）の見出しが無ければ書き足します。
+// 一度確かめたら、このサーバーが動いている間は確かめ直しません（読み込みの回数を減らすため）。
+let headerChecked = false;
+async function ensureHeader(sheets: ReturnType<typeof getSheets>, sheetId: string) {
+  if (headerChecked) return;
+  const res = await sheets.spreadsheets.values.get({ spreadsheetId: sheetId, range: `${SHEET_NAME}!A1:Z1` });
+  const current = res.data.values?.[0] ?? [];
+  if (current.length < HEADER_ROW.length) {
+    await sheets.spreadsheets.values.update({
+      spreadsheetId: sheetId,
+      range: `${SHEET_NAME}!A1`,
+      valueInputOption: 'RAW',
+      requestBody: { values: [HEADER_ROW] },
+    });
+  }
+  headerChecked = true;
+}
+
+// 並び順の欄の文字を数字に直します（空欄・数字でないものは null）。
+function parseOrder(v: unknown): number | null {
+  if (v === undefined || v === null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? n : null;
+}
+
 // シートの全行を読み、ToDo の配列にします。
 async function readAll(): Promise<Todo[]> {
   const { sheetId, sheets } = await connect();
@@ -165,7 +194,7 @@ async function readAll(): Promise<Todo[]> {
   }
   const res = await sheets.spreadsheets.values.get({
     spreadsheetId: sheetId,
-    range: `${SHEET_NAME}!A2:G`,
+    range: `${SHEET_NAME}!A2:${ORDER_COLUMN}`,
   });
   const rows = res.data.values ?? [];
   return rows.map((r) => ({
@@ -176,6 +205,7 @@ async function readAll(): Promise<Todo[]> {
     done: r[4] === DONE_MARK,
     createdAt: r[5] ?? '',
     updatedAt: r[6] ?? '',
+    order: parseOrder(r[7]),
   }));
 }
 
@@ -214,6 +244,7 @@ export async function addTodo(input: {
   dueDate: string;
   id?: string; // 「元に戻す」で作り直すときに使う、元と同じ ID
   createdAt?: string; // 同じく、元と同じ作成日時
+  order?: number | null; // 同じく、元と同じ並び順
 }): Promise<Todo> {
   const mode = getStoreMode();
   const now = nowString();
@@ -225,6 +256,10 @@ export async function addTodo(input: {
     done: false,
     createdAt: input.createdAt || now,
     updatedAt: now,
+    // 新しく登録したものは「自分の順」の一番上に入れます。
+    // いまの時刻にマイナスを付けた数は、並べ替えで付く 1, 2, 3… より小さく、あとで作ったものほど小さくなります。
+    // （一番小さい数を調べるためにシートを読み直さなくて済みます）
+    order: input.order !== undefined ? input.order : -Date.now(),
   };
   if (mode === 'trial') {
     memoryTodos.push(todo);
@@ -242,7 +277,8 @@ export async function addTodo(input: {
       range: `${SHEET_NAME}!A1`,
       // RAW：入れた文字をそのまま保存する（「=」で始まるタイトルが計算式にならないように）
       valueInputOption: 'RAW',
-      requestBody: { values: [[todo.id, todo.title, todo.content, todo.dueDate, todo.done ? DONE_MARK : '', todo.createdAt, todo.updatedAt]] },
+      // 並び順は文字として保存します（大きな数が「1.7E+12」のような形で読み戻されないように）。
+      requestBody: { values: [[todo.id, todo.title, todo.content, todo.dueDate, todo.done ? DONE_MARK : '', todo.createdAt, todo.updatedAt, todo.order === null ? '' : String(todo.order)]] },
     });
   } catch (e) {
     throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
@@ -252,7 +288,7 @@ export async function addTodo(input: {
 
 export async function updateTodo(
   id: string,
-  patch: { title?: string; content?: string; dueDate?: string; done?: boolean }
+  patch: { title?: string; content?: string; dueDate?: string; done?: boolean; order?: number }
 ): Promise<Todo | null> {
   const mode = getStoreMode();
   if (mode === 'trial') {
@@ -262,6 +298,7 @@ export async function updateTodo(
     if (patch.content !== undefined) t.content = patch.content;
     if (patch.dueDate !== undefined) t.dueDate = patch.dueDate;
     if (patch.done !== undefined) t.done = patch.done;
+    if (patch.order !== undefined) t.order = patch.order;
     t.updatedAt = nowString();
     return t;
   }
@@ -270,7 +307,7 @@ export async function updateTodo(
     const row = await findRow(sheets, sheetId, id);
     const res = await sheets.spreadsheets.values.get({
       spreadsheetId: sheetId,
-      range: `${SHEET_NAME}!A${row}:G${row}`,
+      range: `${SHEET_NAME}!A${row}:${ORDER_COLUMN}${row}`,
     });
     const r = res.data.values?.[0] ?? [];
     const current: Todo = {
@@ -281,6 +318,7 @@ export async function updateTodo(
       done: r[4] === DONE_MARK,
       createdAt: r[5] ?? '',
       updatedAt: r[6] ?? '',
+      order: parseOrder(r[7]),
     };
     const next: Todo = {
       ...current,
@@ -288,6 +326,7 @@ export async function updateTodo(
       content: patch.content !== undefined ? patch.content : current.content,
       dueDate: patch.dueDate !== undefined ? patch.dueDate : current.dueDate,
       done: patch.done !== undefined ? patch.done : current.done,
+      order: patch.order !== undefined ? patch.order : current.order,
       updatedAt: nowString(),
     };
     await sheets.spreadsheets.values.update({
@@ -295,7 +334,7 @@ export async function updateTodo(
       range: `${SHEET_NAME}!A${row}`,
       // RAW：入れた文字をそのまま保存する（「=」で始まるタイトルが計算式にならないように）
       valueInputOption: 'RAW',
-      requestBody: { values: [[next.id, next.title, next.content, next.dueDate, next.done ? DONE_MARK : '', next.createdAt, next.updatedAt]] },
+      requestBody: { values: [[next.id, next.title, next.content, next.dueDate, next.done ? DONE_MARK : '', next.createdAt, next.updatedAt, next.order === null ? '' : String(next.order)]] },
     });
     return next;
   } catch (e) {
@@ -336,4 +375,70 @@ async function getSheetInternalId(sheets: ReturnType<typeof getSheets>, sheetId:
     throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
   }
   return target.properties.sheetId;
+}
+
+// ---------------------------------------------------------------
+// 並び順をまとめて保存します（ドラッグで並べ替えたあと）。
+// ids の順に 1, 2, 3… を「並び順」の列に書きます。
+// 1 回の送信（batchUpdate）でまとめて書くので、途中で半分だけ変わることがありません。
+// ---------------------------------------------------------------
+export async function reorderTodos(ids: string[]): Promise<void> {
+  const mode = getStoreMode();
+  if (mode === 'trial') {
+    for (const id of ids) {
+      if (!memoryTodos.some((t) => t.id === id)) {
+        throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
+      }
+    }
+    ids.forEach((id, i) => {
+      const t = memoryTodos.find((x) => x.id === id)!;
+      t.order = i + 1;
+    });
+    return;
+  }
+  if (mode === 'error') throw new TodoStoreError('missing-env', '設定が足りません');
+  const { sheetId, sheets } = await connect();
+  let rowsOfId: Map<string, number>;
+  try {
+    await ensureSheet(sheets, sheetId);
+    const res = await sheets.spreadsheets.values.get({ spreadsheetId: sheetId, range: `${SHEET_NAME}!A2:A` });
+    rowsOfId = new Map((res.data.values ?? []).map((r, i) => [String(r[0] ?? ''), i + 2]));
+  } catch (e) {
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
+  // 1 件でも見つからなければ、何も書かずに知らせます（順番が半分だけ変わらないように）。
+  for (const id of ids) {
+    if (!rowsOfId.has(id)) {
+      throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
+    }
+  }
+  // 行番号で書くので、読んでから書くまでの間に別の端末で行が消されると、1行ずつずれて別のやることに書いてしまう。
+  // そこで、書いたあとに ID と行の対応をもう一度読み、変わっていたら新しい行番号で書き直す（2回まで）。
+  // （Google スプレッドシートには「読んで書く」を一度に行う仕組みが無いため、確かめ直しで防ぐ）
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      await sheets.spreadsheets.values.batchUpdate({
+        spreadsheetId: sheetId,
+        requestBody: {
+          valueInputOption: 'RAW',
+          data: ids.map((id, i) => ({
+            range: `${SHEET_NAME}!${ORDER_COLUMN}${rowsOfId.get(id)}`,
+            values: [[String(i + 1)]],
+          })),
+        },
+      });
+      const again = await sheets.spreadsheets.values.get({ spreadsheetId: sheetId, range: `${SHEET_NAME}!A2:A` });
+      const now = new Map((again.data.values ?? []).map((r, i) => [String(r[0] ?? ''), i + 2]));
+      const moved = ids.some((id) => now.get(id) !== rowsOfId.get(id));
+      if (!moved) return;
+      // 書いている間に行が動いた。消えたものがあれば知らせ、無ければ新しい行番号で書き直す。
+      if (ids.some((id) => !now.has(id))) {
+        throw new TodoStoreError('unknown', 'そのやることは見つかりません（別の端末で削除された可能性があります）');
+      }
+      rowsOfId = now;
+    }
+  } catch (e) {
+    if (e instanceof TodoStoreError) throw e;
+    throw new TodoStoreError('sheet-unavailable', 'スプレッドシートを開けません');
+  }
 }

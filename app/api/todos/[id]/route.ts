@@ -21,8 +21,9 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
       content?: unknown;
       dueDate?: unknown;
       done?: unknown;
+      order?: unknown;
     };
-    const patch: { title?: string; content?: string; dueDate?: string; done?: boolean } = {};
+    const patch: { title?: string; content?: string; dueDate?: string; done?: boolean; order?: number } = {};
 
     if (b.title !== undefined) patch.title = normalizeInput(b.title, { max: TITLE_MAX, required: true });
     if (b.content !== undefined) patch.content = normalizeInput(b.content, { max: CONTENT_MAX, required: false });
@@ -37,6 +38,13 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
         return NextResponse.json({ message: '完了の指定が正しくありません' }, { status: 400 });
       }
       patch.done = b.done;
+    }
+    if (b.order !== undefined) {
+      // 並び順（未完了に戻したとき、自分の順の一番上に入れるため）
+      if (typeof b.order !== 'number' || !Number.isFinite(b.order)) {
+        return NextResponse.json({ message: '並び順の指定が正しくありません' }, { status: 400 });
+      }
+      patch.order = b.order;
     }
 
     const id = String(params.id ?? '');

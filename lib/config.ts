@@ -5,7 +5,11 @@
 export const SHEET_NAME = 'todos_js';
 
 // 1 行目に書く見出し（この順番でセルに保存します）。
-export const HEADER_ROW = ['ID', 'タイトル', '内容', '期日', '完了', '作成日時', '更新日時'];
+export const HEADER_ROW = ['ID', 'タイトル', '内容', '期日', '完了', '作成日時', '更新日時', '並び順'];
+// 「並び順」の列（H 列）。数字が小さいほど「自分の順」で上に出ます。空欄は期日順のあと。
+export const ORDER_COLUMN = 'H';
+// 並び順をまとめて保存するとき、一度に受け付ける件数の上限。
+export const REORDER_MAX = 500;
 
 // 入力できる文字数の上限。
 export const TITLE_MAX = 100; // タイトル（必須）
@@ -34,3 +38,5 @@ export const SESSION_DAYS = 30; // Cookie の有効期間（日）
 export const LIST_CACHE_KEY = 'todo_list_cache_v1';
 // 「ホーム画面に追加」の案内を × で消したことを覚える名前。
 export const INSTALL_HINT_KEY = 'todo_install_hint_closed';
+// 一覧の並び方（「期日順」か「自分の順」か）を覚える名前。
+export const SORT_MODE_KEY = 'todo_sort_mode';
