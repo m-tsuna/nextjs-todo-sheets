@@ -15,6 +15,7 @@ import {
   listTodos,
   normalizeInput,
 } from '@/lib/todoStore';
+import { parseRepeatInput } from '@/lib/repeat';
 
 export const dynamic = 'force-dynamic';
 
@@ -55,6 +56,14 @@ export async function POST(req: Request) {
     if (!isValidDueDate(dueDateRaw)) {
       return NextResponse.json({ message: '期日の形式が正しくありません' }, { status: 400 });
     }
+    // 繰り返し（毎日・毎週・毎月・毎年）。期日が無いと繰り返せません。
+    const repeat = parseRepeatInput((body as { repeat?: unknown }).repeat);
+    if (repeat === null) {
+      return NextResponse.json({ message: '繰り返しの指定が正しくありません' }, { status: 400 });
+    }
+    if (repeat && !dueDateRaw) {
+      return NextResponse.json({ message: '繰り返すには期日を入れてください' }, { status: 400 });
+    }
     // 「元に戻す」で作り直すときは、元と同じ ID と作成日時を受け取ります。
     const idRaw = (body as { id?: unknown }).id;
     const createdAtRaw = (body as { createdAt?: unknown }).createdAt;
@@ -71,6 +80,12 @@ export async function POST(req: Request) {
       id && (orderRaw === null || (typeof orderRaw === 'number' && Number.isFinite(orderRaw)))
         ? (orderRaw as number | null)
         : undefined;
+    // 毎月・毎年の「もとの日」（元に戻すとき）。1〜31 の整数でなければ使わず、期日の日にします。
+    const repeatDayRaw = (body as { repeatDay?: unknown }).repeatDay;
+    const repeatDay =
+      id && typeof repeatDayRaw === 'number' && Number.isInteger(repeatDayRaw) && repeatDayRaw >= 1 && repeatDayRaw <= 31
+        ? repeatDayRaw
+        : undefined;
     const todo = await addTodo({
       title,
       content,
@@ -78,6 +93,8 @@ export async function POST(req: Request) {
       id,
       createdAt,
       order,
+      repeat: repeat ?? '',
+      repeatDay,
     });
     return NextResponse.json(todo, { status: 201 });
   } catch (e) {
