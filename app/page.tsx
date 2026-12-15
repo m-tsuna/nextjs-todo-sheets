@@ -1014,7 +1014,9 @@ function DraggableRow({
           onContextMenu={(e) => e.preventDefault()}
           // touch-none：つまみの上では画面のスクロールをさせない（指の動きをドラッグに使う）
           // select-none と touch-callout:none：つまみの長押しで文字の選択や長押しメニューを始めない
-          style={{ WebkitTouchCallout: 'none' }}
+          // tap-highlight を透明に：iPhone は押したボタンに灰色の四角を付けるが、行を動かしても
+          // 四角は押した場所に残り、残像のように見えるため（押していることは行の影と拡大で分かる）
+          style={{ WebkitTouchCallout: 'none', WebkitTapHighlightColor: 'transparent' }}
           className="-my-1 -mr-1 flex h-11 w-11 shrink-0 cursor-grab touch-none select-none items-center justify-center rounded-lg text-slate-400 active:cursor-grabbing"
         >
           <GripVertical className="h-5 w-5" />
