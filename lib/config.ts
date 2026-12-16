@@ -5,9 +5,17 @@
 export const SHEET_NAME = 'todos_js';
 
 // 1 行目に書く見出し（この順番でセルに保存します）。
-export const HEADER_ROW = ['ID', 'タイトル', '内容', '期日', '完了', '作成日時', '更新日時', '並び順'];
+export const HEADER_ROW = ['ID', 'タイトル', '内容', '期日', '完了', '作成日時', '更新日時', '並び順', '繰り返し', '次の回'];
 // 「並び順」の列（H 列）。数字が小さいほど「自分の順」で上に出ます。空欄は期日順のあと。
 export const ORDER_COLUMN = 'H';
+// 一番右の列（J 列「次の回」）。1行を読み書きするときは A 列からここまで。
+export const LAST_COLUMN = 'J';
+
+// 繰り返しの種類。シートの「繰り返し」の欄（I 列）には、この文字を書きます。
+// 毎月・毎年は「もとの日」も覚えるため「毎月:31」のように書きます（1/31 → 2/28 → 3/31 にするため）。
+// 「次の回」の欄（J 列）には、完了したときに作った次の回の ID を書きます（元に戻すときに消すため）。
+export const REPEAT_KINDS = ['毎日', '毎週', '毎月', '毎年'] as const;
+export type RepeatKind = (typeof REPEAT_KINDS)[number];
 // 並び順をまとめて保存するとき、一度に受け付ける件数の上限。
 export const REORDER_MAX = 500;
 

@@ -1,3 +1,5 @@
+import type { RepeatKind } from './config';
+
 // 画面とサーバーの両方で使う「ToDo 1 件」の形を決めています。
 // dueDate（期日）と日時は、どれも「YYYY-MM-DD」や「YYYY-MM-DD HH:MM:SS」という文字列です。
 // （ブラウザとサーバーで時刻のずれが起きないよう、文字列でやり取りします）
@@ -11,6 +13,15 @@ export type Todo = {
   createdAt: string; // 作成日時
   updatedAt: string; // 更新日時
   order: number | null; // 「自分の順」の並び順（小さいほど上。未設定は null）
+  repeat: RepeatKind | ''; // 繰り返し（毎日・毎週・毎月・毎年。なしは空文字）
+  repeatDay: number | null; // 毎月・毎年の「もとの日」（1/31 → 2/28 → 3/31 にするため）
+  nextId: string; // 完了したときに作った次の回の ID（無ければ空文字）
+};
+
+// PATCH /api/todos/[id] の返事。更新した1件に、繰り返しで増えた・消えた次の回の知らせを足します。
+export type PatchResponse = Todo & {
+  createdNext: Todo | null; // 完了にして作られた次の回
+  removedNextId: string | null; // 未完了に戻して消えた次の回の ID
 };
 
 // GET /api/todos の返事の形。

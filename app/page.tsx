@@ -2,8 +2,9 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, Reorder, motion, useDragControls } from 'framer-motion';
-import { Check, ChevronDown, GripVertical, Plus, Square, Undo2, WifiOff, X } from 'lucide-react';
-import { CONTENT_MAX, INSTALL_HINT_KEY, LIST_CACHE_KEY, SORT_MODE_KEY, TITLE_MAX } from '@/lib/config';
+import { Check, ChevronDown, GripVertical, Plus, Repeat, Square, Undo2, WifiOff, X } from 'lucide-react';
+import { CONTENT_MAX, INSTALL_HINT_KEY, LIST_CACHE_KEY, REPEAT_KINDS, SORT_MODE_KEY, TITLE_MAX } from '@/lib/config';
+import { dayOf, needsBaseDay, nextDueDate, type RepeatKind } from '@/lib/repeat';
 import {
   Sheet,
   SheetContent,
@@ -14,22 +15,28 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
-import type { ListResponse, Todo } from '@/lib/types';
+import type { ListResponse, PatchResponse, Todo } from '@/lib/types';
 
 type FormState = {
   id: string | null; // null は新規、ID ありは編集
   title: string;
   content: string;
   dueDate: string;
+  repeat: RepeatKind | ''; // 繰り返し（なしは空文字）
+  // 編集のとき、開いた時点の期日・繰り返し・もとの日（「次は 〇〇」を正しく出すため）
+  orig: { dueDate: string; repeat: RepeatKind | ''; repeatDay: number | null } | null;
 };
 
 // 画面下に出す「元に戻す」バーの中身。
 type UndoState =
-  | { kind: 'done'; todo: Todo } // 完了にした（未完了に戻せる）
+  | { kind: 'done'; todo: Todo; nextDue: string | null } // 完了にした（未完了に戻せる）。nextDue は繰り返しで作った次の回の期日
   | { kind: 'delete'; todo: Todo }; // 削除した（同じ内容で作り直せる）
 
+// サーバーが返したエラーの文（利用者向けの日本語）。通信そのものの失敗と見分けるために使います。
+class ServerMessage extends Error {}
+
 // 空欄の入力フォーム（新規登録のときの初期状態）
-const emptyForm: FormState = { id: null, title: '', content: '', dueDate: '' };
+const emptyForm: FormState = { id: null, title: '', content: '', dueDate: '', repeat: '', orig: null };
 
 // ------------------------------------------------------------
 // 圏外用の保存（localStorage）。最後に読めた一覧と、その時刻を置きます。
@@ -379,6 +386,21 @@ export default function TodoPage() {
     }
   };
 
+  // 繰り返しで作られた次の回を一覧に足し、消えた次の回を一覧から外します。
+  const applyRepeatResult = (data: PatchResponse | null) => {
+    if (!data) return;
+    const created = data.createdNext;
+    const removedId = data.removedNextId;
+    if (!created && !removedId) return;
+    setTodos((ts) => {
+      let n = ts;
+      if (removedId) n = n.filter((t) => t.id !== removedId);
+      if (created && !n.some((t) => t.id === created.id)) n = [...n, created];
+      // もとの行の「次の回」の欄も、サーバーと同じにしておきます
+      return n.map((t) => (t.id === data.id ? { ...t, nextId: data.nextId } : t));
+    });
+  };
+
   // ------------------------------------------------------------
   // 完了・未完了の切り替え。先に画面を変え、失敗したら元に戻します。
   // ------------------------------------------------------------
@@ -415,12 +437,24 @@ export default function TodoPage() {
         window.location.href = '/login';
         return;
       }
-      if (!res.ok) throw new Error();
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new ServerMessage(typeof err.message === 'string' ? err.message : '');
+      }
+      // 繰り返しのものは、サーバーが次の回を作る・消すので、その知らせを一覧に入れます。
+      const data = (await res.json().catch(() => null)) as PatchResponse | null;
+      applyRepeatResult(data);
       // 完了にしたときだけ「元に戻す」を出します（未完了に戻す操作では出しません）。
-      if (!todo.done) showUndo({ kind: 'done', todo });
-    } catch {
+      if (!todo.done) showUndo({ kind: 'done', todo, nextDue: data?.createdNext?.dueDate ?? null });
+    } catch (e) {
       setTodos(prev);
-      setBanner('保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました');
+      // サーバーが返した文（直し方つき）だけをそのまま出します。
+      // 通信が切れたときのブラウザの文（Failed to fetch など）は英語で分かりにくいので出しません。
+      setBanner(
+        e instanceof ServerMessage && e.message
+          ? `${e.message}。画面は元に戻しました`
+          : '保存できませんでした（通信エラー）→ 電波の良い所でもう一度押してください。画面は元に戻しました'
+      );
     } finally {
       sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
@@ -436,6 +470,8 @@ export default function TodoPage() {
     const title = form.title.trim();
     const content = form.content.trim();
     const dueDate = form.dueDate;
+    const repeat = form.repeat;
+    if (repeat && !dueDate) return; // 繰り返しには期日が要る（ボタンも押せないようにしてある）
 
     // 「先に画面を変える」ための仮の ToDo を作ります。
     if (form.id === null) {
@@ -448,11 +484,14 @@ export default function TodoPage() {
         done: false,
         createdAt: '',
         updatedAt: '',
+        repeat,
+        repeatDay: null,
+        nextId: '',
       };
       setTodos((ts) => [temp, ...ts]);
     } else {
       setTodos((ts) =>
-        ts.map((t) => (t.id === form.id ? { ...t, title, content, dueDate } : t))
+        ts.map((t) => (t.id === form.id ? { ...t, title, content, dueDate, repeat } : t))
       );
     }
     setSheetOpen(false);
@@ -464,12 +503,12 @@ export default function TodoPage() {
         ? await fetch('/api/todos', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title, content, dueDate }),
+            body: JSON.stringify({ title, content, dueDate, repeat }),
           })
         : await fetch(`/api/todos/${form.id}`, {
             method: 'PATCH',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ title, content, dueDate }),
+            body: JSON.stringify({ title, content, dueDate, repeat }),
           });
       if (res.status === 401) {
         setBanner('ログインが切れました → 合言葉をもう一度入れてください');
@@ -540,6 +579,8 @@ export default function TodoPage() {
           body: JSON.stringify({ done: false }),
         });
         if (!res.ok) throw new Error();
+        // 繰り返しで作った次の回が消えたら、一覧からも外します
+        applyRepeatResult((await res.json().catch(() => null)) as PatchResponse | null);
       } catch {
         setTodos(prev);
         setBanner('元に戻せませんでした（通信エラー）→ 電波の良い所でもう一度お試しください');
@@ -551,7 +592,7 @@ export default function TodoPage() {
     // 削除のやり直し。同じ ID と作成日時を渡して作り直します。
     const todo = state.todo;
     const prev = todos;
-    setTodos((ts) => [...ts, { ...todo, done: false }]);
+    setTodos((ts) => [...ts, { ...todo }]); // 完了していたものは完了のまま戻す
     sendingRef.current += 1;
     try {
       const res = await fetch('/api/todos', {
@@ -564,6 +605,11 @@ export default function TodoPage() {
           title: todo.title,
           content: todo.content,
           dueDate: todo.dueDate,
+          repeat: todo.repeat ?? '', // 繰り返しと「もとの日」も元どおりに
+          repeatDay: todo.repeatDay ?? null,
+          done: todo.done, // 完了していたものは完了のまま（未完了で戻すと、次の回と2つ並ぶため）
+          nextId: todo.nextId ?? '',
+          updatedAt: todo.updatedAt, // 更新日時も元どおり（次の回の「まだ手を付けていない」印を保つ）
         }),
       });
       if (!res.ok) throw new Error();
@@ -575,6 +621,25 @@ export default function TodoPage() {
       sendingRef.current = Math.max(0, sendingRef.current - 1);
     }
   };
+
+  // 入力中の繰り返しの案内：「次は 2027-01-12」か、期日が無いときの注意
+  const repeatHint = (() => {
+    if (form.repeat === '') return form.dueDate ? null : { tone: 'muted', text: '繰り返すには、先に期日を入れてください' };
+    if (!form.dueDate) return { tone: 'error', text: '繰り返すには期日を入れてください' };
+    if (!today) return null;
+    // 編集で期日も繰り返しも変えていなければ、覚えている「もとの日」を使います（2/28 → 3/31 のため）
+    const o = form.orig;
+    const base =
+      o && o.dueDate === form.dueDate && o.repeat === form.repeat && o.repeatDay
+        ? o.repeatDay
+        : needsBaseDay(form.repeat)
+          ? dayOf(form.dueDate)
+          : null;
+    const next = nextDueDate(form.dueDate, form.repeat, base, today);
+    // 期日の形がおかしいとき（シートに手で「2026/12/20」と書いた場合など）は、計算せずに知らせます
+    if (!next) return { tone: 'error', text: '期日の形式が正しくありません → 期日を選び直してください' };
+    return { tone: 'info', text: `完了にすると、次は ${next} の分ができます` };
+  })();
 
   // ------------------------------------------------------------
   // 画面
@@ -603,7 +668,14 @@ export default function TodoPage() {
                 type="button"
                 onClick={() => {
                   if (blockIfOffline()) return;
-                  setForm({ id: t.id, title: t.title, content: t.content, dueDate: t.dueDate });
+                  setForm({
+                    id: t.id,
+                    title: t.title,
+                    content: t.content,
+                    dueDate: t.dueDate,
+                    repeat: t.repeat ?? '',
+                    orig: { dueDate: t.dueDate, repeat: t.repeat ?? '', repeatDay: t.repeatDay ?? null },
+                  });
                   setSheetOpen(true);
                 }}
                 className="min-w-0 flex-1 text-left"
@@ -626,6 +698,11 @@ export default function TodoPage() {
                   {t.dueDate && (
                     <span className={t.done ? 'text-slate-300' : 'text-slate-400'}>
                       期日 {t.dueDate}
+                    </span>
+                  )}
+                  {t.repeat && (
+                    <span className={`flex items-center gap-0.5 ${t.done ? 'text-slate-300' : 'text-blue-600'}`}>
+                      <Repeat className="h-3 w-3" aria-hidden /> {t.repeat}
                     </span>
                   )}
                 </div>
@@ -785,7 +862,11 @@ export default function TodoPage() {
                 exit={{ opacity: 0, y: 8 }}
                 className="mb-2 flex items-center justify-between gap-3 rounded-xl bg-slate-800 px-4 py-3 text-sm text-white"
               >
-                <span>{undo.kind === 'done' ? '完了にしました' : '削除しました'}</span>
+                <span>
+                  {undo.kind === 'done' ? '完了にしました' : '削除しました'}
+                  {/* 繰り返しのものは、次の回ができたことも知らせます */}
+                  {undo.kind === 'done' && undo.nextDue && <span className="block text-xs text-slate-300">次は {undo.nextDue}</span>}
+                </span>
                 <button
                   type="button"
                   onClick={() => void undoAction(undo)}
@@ -851,10 +932,47 @@ export default function TodoPage() {
               />
             </div>
 
+            {/* 繰り返し。期日が無いと選べません */}
+            <div className="space-y-1.5">
+              <Label>繰り返し</Label>
+              <div role="radiogroup" aria-label="繰り返し" className="grid grid-cols-5 gap-1.5">
+                {(['', ...REPEAT_KINDS] as const).map((k) => {
+                  const selected = form.repeat === k;
+                  const disabled = k !== '' && !form.dueDate;
+                  return (
+                    <button
+                      key={k || 'none'}
+                      type="button"
+                      role="radio"
+                      aria-checked={selected}
+                      disabled={disabled}
+                      onClick={() => setForm((f) => ({ ...f, repeat: k }))}
+                      className={`h-11 rounded-lg border text-sm font-medium ${
+                        selected
+                          ? 'border-blue-600 bg-blue-600 text-white'
+                          : 'border-slate-200 bg-white text-slate-700'
+                      } disabled:opacity-40`}
+                    >
+                      {k || 'なし'}
+                    </button>
+                  );
+                })}
+              </div>
+              {repeatHint && (
+                <p
+                  className={`text-xs ${
+                    repeatHint.tone === 'error' ? 'font-semibold text-red-600' : repeatHint.tone === 'info' ? 'text-blue-700' : 'text-slate-500'
+                  }`}
+                >
+                  {repeatHint.text}
+                </p>
+              )}
+            </div>
+
             {/* タイトルが空のあいだは押せない */}
             <Button
               type="button"
-              disabled={!form.title.trim()}
+              disabled={!form.title.trim() || (form.repeat !== '' && !form.dueDate)}
               onClick={() => {
                 if (form.id === null && form.dueDate && form.dueDate < today) {
                   setConfirmOverdue(true);

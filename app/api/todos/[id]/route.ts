@@ -9,6 +9,8 @@ import {
   normalizeInput,
   updateTodo,
 } from '@/lib/todoStore';
+import { parseRepeatInput, type RepeatKind } from '@/lib/repeat';
+import type { PatchResponse } from '@/lib/types';
 
 export const dynamic = 'force-dynamic';
 
@@ -22,8 +24,9 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
       dueDate?: unknown;
       done?: unknown;
       order?: unknown;
+      repeat?: unknown;
     };
-    const patch: { title?: string; content?: string; dueDate?: string; done?: boolean; order?: number } = {};
+    const patch: { title?: string; content?: string; dueDate?: string; done?: boolean; order?: number; repeat?: RepeatKind | '' } = {};
 
     if (b.title !== undefined) patch.title = normalizeInput(b.title, { max: TITLE_MAX, required: true });
     if (b.content !== undefined) patch.content = normalizeInput(b.content, { max: CONTENT_MAX, required: false });
@@ -46,14 +49,23 @@ export async function PATCH(req: Request, { params }: { params: { id: string } }
       }
       patch.order = b.order;
     }
+    if (b.repeat !== undefined) {
+      const repeat = parseRepeatInput(b.repeat);
+      if (repeat === null || repeat === undefined) {
+        return NextResponse.json({ message: '繰り返しの指定が正しくありません' }, { status: 400 });
+      }
+      patch.repeat = repeat;
+    }
 
     const id = String(params.id ?? '');
     if (id.length !== ID_LENGTH) {
       return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
     }
-    const todo = await updateTodo(id, patch);
-    if (!todo) return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
-    return NextResponse.json(todo, { status: 200 });
+    const result = await updateTodo(id, patch);
+    if (!result) return NextResponse.json({ message: 'そのやることは見つかりません（別の端末で削除された可能性があります）' }, { status: 404 });
+    // 更新した1件に、繰り返しで作った次の回・消した次の回の知らせを足して返します。
+    const body2: PatchResponse = { ...result.todo, createdNext: result.createdNext, removedNextId: result.removedNextId };
+    return NextResponse.json(body2, { status: 200 });
   } catch (e) {
     return errorResponse(e);
   }
